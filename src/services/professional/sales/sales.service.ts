@@ -821,12 +821,20 @@ export async function listContractsForDeal(userId: string, dealId: string): Prom
   const res = await query(`SELECT ${CONTRACT_COLS} FROM sales_contracts WHERE user_id=$1 AND deal_id=$2 ORDER BY created_at DESC`, [userId, dealId]);
   return res.rows.map(mapContract2 as never);
 }
+/** New contracts stay drafts until an email provider confirms delivery. */
 async function insertContract(userId: string, data: { dealId: string; title: string; body: string; amountCents: number; currency?: string }): Promise<SalesContract> {
   const res = await query(
-    `INSERT INTO sales_contracts (user_id, deal_id, title, body, amount_cents, currency, status, sent_at)
-     VALUES ($1,$2,$3,$4,$5,$6,'sent', now()) RETURNING ${CONTRACT_COLS}`,
+    `INSERT INTO sales_contracts (user_id, deal_id, title, body, amount_cents, currency, status)
+     VALUES ($1,$2,$3,$4,$5,$6,'draft') RETURNING ${CONTRACT_COLS}`,
     [userId, data.dealId, data.title, data.body, data.amountCents, data.currency ?? "USD"]);
   return mapContract2(res.rows[0] as never);
+}
+
+async function markContractSent(userId: string, contract: SalesContract): Promise<SalesContract> {
+  const res = await query(
+    `UPDATE sales_contracts SET status='sent',sent_at=now()
+      WHERE id=$1 AND user_id=$2 AND status='draft' RETURNING ${CONTRACT_COLS}`, [contract.id, userId]);
+  return res.rows[0] ? mapContract2(res.rows[0] as never) : contract;
 }
 
 // ─── Detail + overview ───────────────────────────────────────────────────────
@@ -1034,13 +1042,19 @@ async function meetingFollowupCore(user: AppUser, deal: SalesDeal, extracted: { 
     purpose: "a follow-up email after a discovery call that acknowledges the client's pain points and proposes next steps",
     context: `Deal: ${deal.title} (${deal.company ?? ""}). ${painText} Summary: ${extracted.summary}`,
   });
+  const note = `Discovery completed. ${painText} ${extracted.summary}`.trim();
   if (contact?.email) {
-    await sendProfessionalEmail({ user, to: contact.email, subject: draft.subject, body: draft.body, tag: "sales_meeting_followup" });
+    const delivery = await sendProfessionalEmail({ user, to: contact.email, subject: draft.subject, body: draft.body, tag: "sales_meeting_followup" });
+    if (delivery.status !== "sent") {
+      // Keep the notes, but leave the stage alone so a retry cannot advance the deal twice.
+      await logActivity(user.id, { dealId: deal.id, kind: "meeting_logged", note });
+      return { ok: false, message: `Meeting notes saved. ${delivery.message}` };
+    }
   }
   const nextStage: DealStage = deal.stage === "lead" ? "qualified" : deal.stage === "qualified" ? "proposal" : deal.stage;
   await updateDeal(user.id, deal.id, { stage: nextStage });
-  await logActivity(user.id, { dealId: deal.id, kind: "meeting_logged", note: `Discovery completed. ${painText} ${extracted.summary}`.trim() });
-  await recordActivity({ userId: user.id, persona: PERSONA, kind: "meeting_followup", title: `Follow-up sent for ${deal.title}`, detail: contact?.email ? `to ${contact.name}` : "logged (no contact email)", entityType: "sales_deal", entityId: deal.id });
+  await logActivity(user.id, { dealId: deal.id, kind: "meeting_logged", note });
+  await recordActivity({ userId: user.id, persona: PERSONA, kind: "meeting_followup", title: contact?.email ? `Follow-up sent for ${deal.title}` : `Meeting logged for ${deal.title}`, detail: contact?.email ? `to ${contact.name}` : "logged (no contact email)", entityType: "sales_deal", entityId: deal.id });
   return { ok: true, message: contact?.email ? `Follow-up sent to ${contact.name}; deal moved to ${nextStage}.` : `Logged meeting; deal moved to ${nextStage} (no contact email to send to).` };
 }
 
@@ -1081,16 +1095,23 @@ export async function generateContract(user: AppUser, dealId: string): Promise<{
     purpose: "a clear, professional proposal/contract with scope, term, and pricing (put the FULL contract text in the body field)",
     context: `Client: ${contact?.name ?? deal.contactName ?? ""}${deal.company ? `, ${deal.company}` : ""}. Deal: ${deal.title}. Total value: ${fmt}.`,
   });
-  const contract = await insertContract(user.id, { dealId: deal.id, title: `${deal.title} — Agreement`, body: draft.body, amountCents: deal.amountCents, currency: deal.currency });
+  let contract = await insertContract(user.id, { dealId: deal.id, title: `${deal.title} — Agreement`, body: draft.body, amountCents: deal.amountCents, currency: deal.currency });
   if (contact?.email) {
-    await sendProfessionalEmail({
+    const delivery = await sendProfessionalEmail({
       user, to: contact.email, subject: `Agreement for your review — ${deal.title}`,
       body: `${draft.body}\n\n— To accept, reply "I accept" to this email and we'll countersign.`,
       tag: "sales_contract",
     });
+    if (delivery.status !== "sent") {
+      await logActivity(user.id, { dealId: deal.id, kind: "contract_drafted", note: `Contract drafted, delivery not confirmed (${fmt})` });
+      return { ok: false, message: `Contract saved as a draft. ${delivery.message}`, contract };
+    }
+    contract = await markContractSent(user.id, contract);
   }
-  await logActivity(user.id, { dealId: deal.id, kind: "contract_sent", note: `Contract sent (${fmt})` });
-  await recordActivity({ userId: user.id, persona: PERSONA, kind: "contract_sent", title: `Contract sent for ${deal.title}`, detail: contact?.email ? `to ${contact.name}` : "generated (no email)", entityType: "sales_deal", entityId: deal.id });
+  const kind = contact?.email ? "contract_sent" : "contract_drafted";
+  const verb = contact?.email ? "sent" : "drafted";
+  await logActivity(user.id, { dealId: deal.id, kind, note: `Contract ${verb} (${fmt})` });
+  await recordActivity({ userId: user.id, persona: PERSONA, kind, title: `Contract ${verb} for ${deal.title}`, detail: contact?.email ? `to ${contact.name}` : "generated (no email)", entityType: "sales_deal", entityId: deal.id });
   return { ok: true, message: contact?.email ? `Contract emailed to ${contact.name}.` : "Contract generated but not emailed — add a contact with an email to this deal, then generate again to send it.", contract };
 }
 
