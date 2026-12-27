@@ -201,7 +201,9 @@ export function summarizeAction(
     case "prepare_meeting_packet":
       return `Prepare a meeting packet for ${args.clientName ?? "the client"} and email it to you.`;
     case "send_client_update":
-      return `Send ${args.clientName ?? "the client"} a ${args.topic ?? "portfolio update"} email.`;
+      return args.body
+        ? `Email ${args.clientName ?? "the client"} at ${args.toEmail}.\n\nSubject: ${args.subject}\n\n${args.body}`
+        : `Send ${args.clientName ?? "the client"} a ${args.topic ?? "portfolio update"} email.`;
     case "resolve_compliance":
       return `Mark ${args.type ? `${args.type} ` : ""}compliance action(s)${args.clientName ? ` for ${args.clientName}` : ""} as done.`;
     case "pause_client":

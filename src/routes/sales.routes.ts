@@ -5,11 +5,12 @@
  * as-is for chat + autonomy.
  */
 
+import { getContactTimeline } from "../services/professional/sales/contact-timeline.service";
 import { Router, Request, Response, NextFunction } from "express";
 import { z } from "zod";
 import { authMiddleware } from "../middleware/auth";
 import { AuthenticatedRequest } from "../types";
-import { BadRequestError, NotFoundError } from "../utils/errors";
+import { AppError, BadRequestError, NotFoundError } from "../utils/errors";
 import { marketingInboundFormRateLimit } from "../middleware/rateLimit";
 import { getMarketingTurnstileConfig, validateMarketingTurnstile } from "../services/professional/marketing/turnstile.service";
 import { listMarketingApprovalHistory } from "../services/professional/marketing/content.service";
@@ -341,6 +342,13 @@ router.patch("/contacts/:id", async (req, res, next) => {
     res.json({ contact });
   } catch (err) { next(err); }
 });
+router.get("/contacts/:id/timeline", async (req, res, next) => {
+  try {
+    if (!z.string().uuid().safeParse(req.params.id).success) throw new AppError("Contact not found.", 404);
+    res.json(await getContactTimeline(uid(req), req.params.id));
+  } catch (err) { next(err); }
+});
+
 router.get("/contacts/:id/marketing-consent", async (req, res, next) => {
   try { res.json({ events: await listMarketingConsentEvents(uid(req), req.params.id) }); }
   catch (err) { next(err); }

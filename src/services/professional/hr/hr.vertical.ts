@@ -67,9 +67,9 @@ export async function createOpening(userId: string, data: { title: string; depar
 }
 
 export async function seedDemo(userId: string): Promise<{ count: number }> {
-  // Reset-and-reseed for a clean demo.
-  await query(`DELETE FROM hr_candidates WHERE user_id = $1`, [userId]);
-  await query(`DELETE FROM hr_openings WHERE user_id = $1`, [userId]);
+  // Replace earlier demo rows only. Real candidates and openings are never touched.
+  await query(`DELETE FROM hr_candidates WHERE user_id = $1 AND source = 'demo'`, [userId]);
+  await query(`DELETE FROM hr_openings WHERE user_id = $1 AND source = 'demo'`, [userId]);
   await createOpening(userId, { title: "Senior Frontend Engineer", department: "Engineering", location: "Remote", source: "demo" });
   await createOpening(userId, { title: "Product Designer", department: "Design", location: "NYC", source: "demo" });
   const cands: { name: string; email: string; role: string; stage: CandidateStage; resumeText: string }[] = [

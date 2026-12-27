@@ -43,5 +43,5 @@ test("empty overview has explicit zero totals without inventing a currency conve
   const result = buildSalesOverview([], [], now);
   assert.deepEqual(result.pipelineByCurrency, []); assert.deepEqual(result.wonByCurrency, []);
   assert.equal(result.pipelineValueCents, 0); assert.equal(result.openCount, 0);
-  assert.equal(result.briefing, "0 open deal(s) worth USD 0; 0 need attention.");
+  assert.equal(result.briefing, "0 open deals worth USD 0. None has gone quiet.");
 });

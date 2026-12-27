@@ -520,3 +520,15 @@ and numeric totals, with explicit accessible sharing destinations.
 Composio tools prioritize named connected apps and request preferred slugs
 explicitly. WhatsApp is Business-only. DocuSign needs custom OAuth configuration;
 its native envelope lifecycle is separate from legacy emailed agreements.
+
+### Professional workflows
+
+`src/services/professional/workflows/` runs staged work for all four selectable roles. `templates.ts` holds the
+stages, `workflow.model.ts` the pure rules, `effects.ts` the record changes and `workflow.service.ts` the storage.
+
+- Every change claims `revision` first; a stale or double request gets 409. Keep that order for new actions.
+- Fields marked `human` are decisions, facts or advice. Never let a draft fill them.
+- `next` and `close` are reserved route targets and cannot be stage ids. `templateProblems` checks every template.
+- Stage emails record the attempt before sending. An unconfirmed send needs `again: true` to repeat.
+- Demo loaders delete only `source = 'demo'` rows. Do not widen that.
+- Migration 099 must be applied before this code is deployed.

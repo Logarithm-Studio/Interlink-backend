@@ -40,6 +40,15 @@ export async function listTickets(userId: string): Promise<SupportTicket[]> {
   return res.rows.map(mapRow as never);
 }
 
+export async function getTicket(userId: string, id: string): Promise<SupportTicket | null> {
+  const res = await query(
+    `SELECT id, subject, body, customer_name, customer_email, priority, status, category, sla_due_at, source, created_at
+       FROM support_tickets WHERE id = $1 AND user_id = $2`,
+    [id, userId],
+  );
+  return res.rows[0] ? mapRow(res.rows[0] as never) : null;
+}
+
 export async function createTicket(
   userId: string,
   data: { subject: string; body?: string; customerName?: string; customerEmail?: string; priority?: TicketPriority; category?: string; source?: string },
@@ -70,6 +79,10 @@ export async function updateTicket(
         priority = COALESCE($3, priority),
         status   = COALESCE($4, status),
         category = COALESCE($5, category),
+        -- The deadline follows the priority, measured from when the customer first wrote.
+        sla_due_at = CASE WHEN $3::text IS NULL OR $3 = priority THEN sla_due_at
+          ELSE created_at + CASE $3 WHEN 'urgent' THEN interval '4 hours' WHEN 'high' THEN interval '8 hours'
+            WHEN 'medium' THEN interval '24 hours' ELSE interval '72 hours' END END,
         updated_at = now()
       WHERE id = $1 AND user_id = $2 AND ($6::text IS NULL OR status=$6)
       RETURNING id, subject, body, customer_name, customer_email, priority, status, category, sla_due_at, source, created_at`,
@@ -79,8 +92,8 @@ export async function updateTicket(
 }
 
 export async function seedDemo(userId: string): Promise<{ count: number }> {
-  // Reset-and-reseed for a clean demo.
-  await query(`DELETE FROM support_tickets WHERE user_id = $1`, [userId]);
+  // Replace earlier demo rows only. Real tickets are never touched.
+  await query(`DELETE FROM support_tickets WHERE user_id = $1 AND source = 'demo'`, [userId]);
   const tickets: { subject: string; body: string; customerName: string; customerEmail: string; priority: TicketPriority }[] = [
     { subject: "Can't log in after password reset", body: "I reset my password but still get 'invalid credentials'.", customerName: "Jordan Blake", customerEmail: "jordan@example.com", priority: "high" },
     { subject: "Refund for duplicate charge", body: "I was billed twice this month, please refund one.", customerName: "Mia Chen", customerEmail: "mia@example.com", priority: "urgent" },
@@ -236,7 +249,7 @@ async function planSlaWatch(userId: string): Promise<AutomationProposal[]> {
     entityType: "support_ticket",
     entityId: t.id,
     tool: "draft_reply",
-    args: { subject: t.subject },
+    args: { ticketId: t.id, subject: t.subject },
   }));
 }
 

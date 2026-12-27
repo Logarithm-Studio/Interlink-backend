@@ -81,6 +81,7 @@ import {
   listCompliance,
   prepareMeetingPacket,
   resolveCompliance,
+  draftClientCommunication,
   sendClientCommunication,
   seedDemoAdvisor,
   setComplianceStatus,
@@ -827,13 +828,25 @@ router.post("/advisor/clients/:id/meeting-packet", async (req: Request, res: Res
   }
 });
 
-const ClientCommBody = z.object({ topic: z.string().max(120).optional() });
+const ClientCommPreviewBody = z.object({ topic: z.string().max(120).optional() });
+router.post("/advisor/clients/:id/communication/preview", async (req: Request, res: Response, next: NextFunction) => {
+  try {
+    const parsed = ClientCommPreviewBody.safeParse(req.body ?? {});
+    if (!parsed.success) throw new BadRequestError("Invalid topic.");
+    res.json(await draftClientCommunication((req as AuthenticatedRequest).user, req.params.id, parsed.data.topic));
+  } catch (err) {
+    next(err);
+  }
+});
+
+// Requires the exact reviewed copy, so a client is never emailed text the advisor has not seen.
+const ClientCommBody = z.object({ toEmail: z.string().email(), subject: z.string().trim().min(1).max(300), body: z.string().trim().min(1).max(20_000) });
 router.post("/advisor/clients/:id/communication", async (req: Request, res: Response, next: NextFunction) => {
   try {
     const user = (req as AuthenticatedRequest).user;
     const parsed = ClientCommBody.safeParse(req.body ?? {});
-    if (!parsed.success) throw new BadRequestError("Invalid topic.");
-    res.json(await sendClientCommunication(user, req.params.id, parsed.data.topic));
+    if (!parsed.success) throw new BadRequestError("Review the recipient, subject and message before sending.");
+    res.json(await sendClientCommunication(user, req.params.id, parsed.data));
   } catch (err) {
     mapSendError(err, next);
   }

@@ -537,3 +537,26 @@ Report email, Slack and Notion operations accept `currency`. Slack requires an
 explicit accessible `channel`; Notion requires an explicit accessible `parentId`.
 Missing/unavailable destinations return `ok: false` without sharing. All three
 transports include the selected currency and record-derived numeric totals.
+
+## Professional workflows
+
+Base `/api/v1/professional/workflows`; needs migration 099 and a chosen professional role.
+Every change sends the `revision` last read; a mismatch returns 409 and changes nothing.
+
+| Method | Path | Body |
+|---|---|---|
+| GET | `/` | Overview: attention, active, waiting, finished, suggestions, templates |
+| POST | `/` | `template`, `title?`, `objective?`, `dueAt?`, `recordType?` + `recordId?`, `values?` |
+| GET | `/:id` | Stages, fields, links, history, handovers |
+| POST | `/:id/save` | `revision`, `values` |
+| POST | `/:id/advance` | `revision`, `values`, `approved`. 422 lists what is missing |
+| POST | `/:id/send` | `revision`, `to`, `subject`, `body`, `again?`. Emails the exact copy once |
+| POST | `/:id/draft` | `values`. Returns a draft; saves nothing |
+| POST | `/:id/reopen` | `revision`, `stage` |
+| POST | `/:id/wait`, `/:id/resume`, `/:id/cancel` | `revision`, plus `reason` (and `until?` for wait) |
+| POST | `/:id/handoff` | `handoff`, `title?`, `note?` |
+
+`GET /api/v1/sales/contacts/:id/timeline` returns one contact's history, deals, workflows and possible duplicates.
+
+`POST /api/v1/accountant/advisor/clients/:id/communication/preview` prepares a client email. Sending with
+`POST .../communication` now requires the reviewed `toEmail`, `subject` and `body`; `{ topic }` alone returns 400.

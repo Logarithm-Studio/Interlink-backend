@@ -5,6 +5,7 @@
  * Gemini to answer grounded in it, and persists the conversation for memory.
  */
 
+import { workflowContext } from "../professional/workflows/workflow.service";
 import { createHash, randomUUID } from "crypto";
 import { query, withTransaction } from "../../config/db";
 import { generateAssistantReply } from "../ai/ai.service";
@@ -42,6 +43,7 @@ import { listContractors, needsW9, sendW9Request } from "./tax.service";
 import {
   buildAdvisorSnapshot,
   prepareMeetingPacket,
+  draftClientCommunication,
   sendClientCommunication,
   resolveCompliance,
   type ComplianceType,
@@ -442,9 +444,9 @@ function summarizeProfessionalAction(
   return verticalSummary ? verticalSummary(name, args) : summarizeAction(name, args);
 }
 
-async function withConnectedApps(userId: string, snapshot: Promise<string>): Promise<string> {
-  const [apps, records] = await Promise.all([connectedAppsSummary(userId), snapshot]);
-  return `${apps}\n${records}`;
+async function withConnectedApps(userId: string, persona: string, snapshot: Promise<string>): Promise<string> {
+  const [apps, records, work] = await Promise.all([connectedAppsSummary(userId), snapshot, workflowContext(userId, persona)]);
+  return [apps, records, work].filter(Boolean).join("\n");
 }
 
 /** The last few turns of a conversation, oldest-first — gives the agent memory. */
@@ -503,6 +505,15 @@ async function validateProfessionalAction(userId: string, persona: string, name:
 }
 
 async function reviewFinanceAction(userId: string, name: string, args: Record<string, unknown>): Promise<Record<string, unknown>> {
+  if (name === "send_client_update") {
+    const clientName = String(args.clientName ?? "").trim();
+    if (!clientName) throw new AppError("Which client should I email?", 400);
+    // Freeze the exact copy into the confirmation, so what is reviewed is what is sent.
+    if (args.toEmail && args.subject && args.body) return args;
+    const owner = (await query<{ email: string }>("SELECT email FROM users WHERE id=$1", [userId])).rows[0];
+    const draft = await draftClientCommunication({ id: userId, email: owner?.email ?? "" } as AppUser, clientName, args.topic ? String(args.topic) : undefined);
+    return { ...args, clientId: draft.clientId, clientName: draft.clientName, toEmail: draft.toEmail, subject: draft.subject, body: draft.body };
+  }
   if (name !== "send_reminder") return args;
   const matches = args.invoiceId ? [await getInvoiceById(userId, String(args.invoiceId))].filter((row): row is Invoice => Boolean(row))
     : (await listInvoices(userId)).filter(row => row.status !== "paid" && row.clientName.toLowerCase() === String(args.clientName ?? "").trim().toLowerCase());
@@ -561,7 +572,7 @@ async function planCommand(
     };
     if (vertical) {
       const [snapshot, history, tools] = await Promise.all([
-        withConnectedApps(userId, vertical.buildSnapshot(userId)),
+        withConnectedApps(userId, persona, vertical.buildSnapshot(userId)),
         loadRecentHistory(convId),
         professionalToolsWithPersonal(userId, vertical.tools, persona, temporalContext.toolGoal ?? message, temporalContext.completedResearchProviders),
       ]);
@@ -614,7 +625,7 @@ async function planCommand(
   }
 
   const [snapshot, financeHistory, tools] = await Promise.all([
-    withConnectedApps(userId, buildSnapshot(userId)),
+    withConnectedApps(userId, "finance", buildSnapshot(userId)),
     loadRecentHistory(convId),
     professionalToolsWithPersonal(userId, AGENT_TOOLS, "finance", message),
   ]);
@@ -885,7 +896,8 @@ async function executeActionOnce(
       case "send_client_update": {
         const clientName = String(args.clientName ?? "").trim();
         if (!clientName) return { ok: false, message: "Which client should I email?" };
-        const sent = await sendClientCommunication(user, clientName, args.topic ? String(args.topic) : undefined);
+        if (!args.toEmail || !args.subject || !args.body) return { ok: false, message: "Prepare this client update again and review the exact email first. Nothing was sent." };
+        const sent = await sendClientCommunication(user, String(args.clientId ?? clientName), { toEmail: String(args.toEmail), subject: String(args.subject), body: String(args.body) });
         return { ok: true, message: `Sent "${sent.subject}" to ${sent.recipients.join(", ")}.` };
       }
       case "resolve_compliance": {

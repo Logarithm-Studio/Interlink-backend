@@ -127,17 +127,16 @@ export async function createLease(userId: string, data: { property: string; tena
 }
 
 /**
- * Load a rich, curated Real-Estate demo book. **Reset-and-reseed**: wipes this user's existing
- * listings/leads/showings/leases first, then inserts a full dataset whose budgets + interests are
+ * Load a rich, curated Real-Estate demo book. Replaces this user's earlier demo rows only (real
+ * listings/leads/showings/leases are never touched), then inserts a full dataset whose budgets + interests are
  * deliberately arranged so `match_buyers` produces strong, varied buyer↔listing shortlists (every
  * buyer matches at least one listing). Idempotent — tap "Load demo" any time for a clean book.
  */
 export async function seedDemo(userId: string): Promise<{ count: number; listings: number; leads: number }> {
-  // Reset (the user explicitly asked to load a clean demo book).
-  await query(`DELETE FROM re_showings WHERE user_id = $1`, [userId]);
-  await query(`DELETE FROM re_leases   WHERE user_id = $1`, [userId]);
-  await query(`DELETE FROM re_leads    WHERE user_id = $1`, [userId]);
-  await query(`DELETE FROM re_listings WHERE user_id = $1`, [userId]);
+  await query(`DELETE FROM re_showings WHERE user_id = $1 AND source = 'demo'`, [userId]);
+  await query(`DELETE FROM re_leases   WHERE user_id = $1 AND source = 'demo'`, [userId]);
+  await query(`DELETE FROM re_leads    WHERE user_id = $1 AND source = 'demo'`, [userId]);
+  await query(`DELETE FROM re_listings WHERE user_id = $1 AND source = 'demo'`, [userId]);
 
   // Inventory — varied price / beds / baths, realistic addresses, a mix of active & pending.
   const listings: { address: string; priceCents: number; beds: number; baths: number; sqft: number; status: ListingStatus }[] = [

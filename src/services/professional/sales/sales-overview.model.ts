@@ -36,7 +36,7 @@ export function buildSalesOverview(deals: readonly SalesDeal[], contracts: reado
     .slice(0, 5)
     .map((deal) => ({ id: deal.id, title: deal.title, company: deal.company, amountCents: deal.amountCents, currency: deal.currency, stage: deal.stage }));
   return {
-    briefing: `${open.length} open deal(s) worth ${formatSalesAmounts(pipelineByCurrency)}; ${atRisk.length} need attention.`,
+    briefing: `${open.length} open ${open.length === 1 ? "deal" : "deals"} worth ${formatSalesAmounts(pipelineByCurrency)}. ${atRisk.length ? `${atRisk.length} quiet for two weeks.` : "None has gone quiet."}`,
     pipelineByCurrency, wonByCurrency,
     // Legacy dollar fields stay available, but must contain USD only.
     pipelineValueCents: usdTotal(pipelineByCurrency), wonValueCents: usdTotal(wonByCurrency),

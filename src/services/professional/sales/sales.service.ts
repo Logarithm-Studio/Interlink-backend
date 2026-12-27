@@ -1221,12 +1221,9 @@ async function planPipelineCleaning(userId: string): Promise<AutomationProposal[
 
 // ─── Demo seed ──────────────────────────────────────────────────────────────
 export async function seedDemo(userId: string): Promise<{ count: number }> {
-  // Reset-and-reseed for a clean demo (children first for FK safety).
-  await query(`DELETE FROM sales_activities WHERE user_id = $1`, [userId]);
-  await query(`DELETE FROM sales_contracts WHERE user_id = $1`, [userId]);
-  await query(`DELETE FROM sales_deals WHERE user_id = $1`, [userId]);
-  await query(`DELETE FROM sales_contacts WHERE user_id = $1`, [userId]);
-  await query(`DELETE FROM sales_reps WHERE user_id = $1`, [userId]);
+  // Replace earlier demo rows only. Real contacts, deals, contracts and activity are never touched.
+  await query(`DELETE FROM sales_deals WHERE user_id = $1 AND source = 'demo'`, [userId]);
+  await query(`DELETE FROM sales_contacts WHERE user_id = $1 AND source = 'demo'`, [userId]);
   const contacts = [
     { name: "Dana Lee", email: "dana@acme.io", company: "Acme Corp", title: "VP Sales", territory: "West" },
     { name: "Sam Rivera", email: "sam@globex.com", company: "Globex LLC", title: "Head of Ops", territory: "East" },
@@ -1240,8 +1237,11 @@ export async function seedDemo(userId: string): Promise<{ count: number }> {
     { title: "Umbrella — renewal", contactName: "", company: "Umbrella Inc", amountCents: 900000, stage: "lead" },
   ];
   for (const d of deals) await createDeal(userId, { ...d, source: "demo" });
-  await createRep(userId, { name: "Alex West", email: "alex@yourco.com", territory: "West" });
-  await createRep(userId, { name: "Robin East", email: "robin@yourco.com", territory: "East" });
+  // Reps carry no source, so add the two examples only when they are missing.
+  const repEmails = new Set((await listReps(userId)).map((rep) => rep.email));
+  for (const rep of [{ name: "Alex West", email: "alex@yourco.com", territory: "West" }, { name: "Robin East", email: "robin@yourco.com", territory: "East" }]) {
+    if (!repEmails.has(rep.email)) await createRep(userId, rep);
+  }
   return { count: deals.length };
 }
 

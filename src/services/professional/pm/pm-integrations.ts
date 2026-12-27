@@ -60,7 +60,7 @@ export async function prdToTickets(user: AppUser, args: { notionPageId?: string;
   const selectedProject = await projectKey(user.id, args.projectKey);
   const result = await structured('Break this PRD into implementable draft user stories. Return ONLY JSON: {"stories":[{"summary":string,"description":string}]}. Use only supplied requirements; each description includes acceptance criteria. Maximum twelve stories.', content.slice(0, 16000),
     z.object({ stories: z.array(z.object({ summary: z.string().trim().min(1).max(240), description: z.string().trim().min(1).max(4000) })).min(1).max(12) }));
-  return { ok: true, message: `Prepared ${result.stories.length} ticket drafts. No tickets were created. Review each exact story and project with create_jira_issue before delivery.`, data: { ...result, projectKey: selectedProject, status: "draft" } };
+  return { ok: true, message: `Prepared ${result.stories.length} ticket drafts. No tickets were created. Review each story and its project before creating any of them.`, data: { ...result, projectKey: selectedProject, status: "draft" } };
 }
 
 export async function sprintInterruption(user: AppUser, args: { defect?: string; slackChannel?: string; alertChannel?: string; projectKey?: string }): Promise<PmResult> {

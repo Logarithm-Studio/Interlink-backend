@@ -15,7 +15,7 @@
 import { createHash, randomUUID } from "crypto";
 import { query } from "../../config/db";
 import { AppUser } from "../../types";
-import { BadRequestError, NotFoundError } from "../../utils/errors";
+import { AppError, BadRequestError, NotFoundError } from "../../utils/errors";
 import { createGmailDraft, sendGmailDraft } from "../email/gmail.service";
 import { recordActivity } from "./activity.service";
 
@@ -25,6 +25,7 @@ export type ComplianceType = "kyc_refresh" | "suitability_review" | "adv_disclos
 export type ComplianceStatus = "open" | "in_progress" | "done";
 
 const ASSET_CLASSES: AssetClass[] = ["equity", "bond", "cash", "alt"];
+const ASSET_NAMES: Record<AssetClass, string> = { equity: "equity", bond: "bonds", cash: "cash", alt: "alternatives" };
 
 /** Target allocation (percent) per risk profile — the baseline drift is measured against. */
 const TARGET_ALLOCATION: Record<RiskProfile, Record<AssetClass, number>> = {
@@ -280,6 +281,9 @@ export async function prepareMeetingPacket(user: AppUser, clientRef: string): Pr
 
 // ─── Client communications ──────────────────────────────────────────────────
 
+/** Exact client email for the advisor to read and edit. Nothing is sent. */
+export interface ClientCommDraft { clientId: string; clientName: string; toEmail: string; subject: string; body: string }
+
 export interface ClientCommResult {
   clientName: string;
   recipients: string[];
@@ -288,17 +292,18 @@ export interface ClientCommResult {
 }
 
 /** Draft a client-facing update (deterministic template) and send it via Gmail. */
-export async function sendClientCommunication(
+export async function draftClientCommunication(
   user: AppUser,
   clientRef: string,
   topic?: string,
-): Promise<ClientCommResult> {
+): Promise<ClientCommDraft> {
   const analysis = await analyzePortfolio(user.id, clientRef);
   const client = analysis.client;
   if (!client.email?.trim()) throw new BadRequestError(`${client.name} has no email on file.`);
 
   const heading = (topic ?? "Quarterly portfolio update").trim();
-  const advisorName = user.email.split("@")[0] || "Your advisor";
+  const profile = await query<{ full_name: string | null }>("SELECT full_name FROM users WHERE id = $1 LIMIT 1", [user.id]);
+  const advisorName = profile.rows[0]?.full_name?.trim() || "Your advisor";
   const performanceNote = analysis.needsRebalance
     ? "Your allocation has drifted from our agreed model, so I'd like to discuss a rebalance at our next meeting."
     : "Your allocation remains in line with our agreed model.";
@@ -312,7 +317,7 @@ export async function sendClientCommunication(
     performanceNote,
     "",
     "Current mix: " +
-      ASSET_CLASSES.map((cls) => `${cls} ${analysis.allocation[cls].pct}%`).join(", ") +
+      ASSET_CLASSES.map((cls) => `${ASSET_NAMES[cls]} ${analysis.allocation[cls].pct}%`).join(", ") +
       ".",
     "",
     "If you'd like to review anything or update your goals, just reply and we'll find a time.",
@@ -321,13 +326,29 @@ export async function sendClientCommunication(
     advisorName,
   ].join("\n");
 
+  return { clientId: client.id, clientName: client.name, toEmail: client.email.trim().toLowerCase(), subject, body };
+}
+
+/** Send the exact copy the advisor reviewed. The recipient must still match the client on file. */
+export async function sendClientCommunication(
+  user: AppUser,
+  clientRef: string,
+  reviewed: { toEmail: string; subject: string; body: string },
+): Promise<ClientCommResult> {
+  const client = await resolveClient(user.id, clientRef);
+  if (!client) throw new NotFoundError("Client");
+  const subject = reviewed.subject.trim(), body = reviewed.body.trim();
+  if (!subject || !body) throw new BadRequestError("Write a subject and message before sending.");
+  if (!client.email || client.email.trim().toLowerCase() !== reviewed.toEmail.trim().toLowerCase()) {
+    throw new AppError("This client's email changed after review. Prepare the update again.", 409);
+  }
   const recipients = [client.email.trim().toLowerCase()];
   await sendViaGmail(user.id, `clientcomm:${client.id}`, recipients, subject, body);
 
   await recordActivity({
     userId: user.id,
     kind: "client_communication_sent",
-    title: `${heading} sent to ${client.name}`,
+    title: `"${subject}" sent to ${client.name}`,
     entityType: "advisor_client",
     entityId: client.id,
     status: "done",
@@ -439,10 +460,9 @@ export function complianceTypeLabel(type: ComplianceType): string {
  * allocation drift (a "Rebalance" badge) against their risk-profile target.
  */
 export async function seedDemoAdvisor(userId: string): Promise<{ clients: number; compliance: number }> {
-  // Reset first (holdings/compliance reference clients; delete children then parents).
-  await query(`DELETE FROM advisor_compliance_items WHERE user_id = $1`, [userId]);
-  await query(`DELETE FROM advisor_holdings WHERE user_id = $1`, [userId]);
-  await query(`DELETE FROM advisor_clients WHERE user_id = $1`, [userId]);
+  // Replace earlier demo clients only; their holdings and compliance items go with them.
+  // Real clients are never touched, and a real client with a demo name is left as it is.
+  await query(`DELETE FROM advisor_clients WHERE user_id = $1 AND source = 'demo'`, [userId]);
 
   // (name, risk, [ [symbol, class, dollars], ... ])
   const demo: { name: string; risk: RiskProfile; email: string; holdings: [string, AssetClass, number][]; notes?: string }[] = [

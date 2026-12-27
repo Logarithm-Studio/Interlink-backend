@@ -36,6 +36,17 @@ function stageTone(stage: string): DashboardItem["tone"] {
   return "default";
 }
 
+const count = (n: number, one: string, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
+const isOverdue = (due: Date | null): boolean => Boolean(due && new Date(due).getTime() < Date.now());
+
+/** Time left on a ticket's response target, in the largest useful unit. */
+export function slaText(due: Date | null, now = Date.now()): string | null {
+  if (!due) return null;
+  const minutes = Math.round((new Date(due).getTime() - now) / 60_000), size = Math.abs(minutes);
+  const text = size < 60 ? `${size} min` : size < 2880 ? `${Math.round(size / 60)} h` : `${Math.round(size / 1440)} days`;
+  return minutes < 0 ? `overdue by ${text}` : `reply due in ${text}`;
+}
+
 export async function buildDashboard(userId: string, persona: string): Promise<DashboardData> {
   const activityRows = await listActivityByPersona(userId, persona, 40);
   const map = (a: (typeof activityRows)[number]) => ({ id: a.id, title: a.title, detail: a.detail, kind: a.kind, createdAt: a.createdAt });
@@ -52,7 +63,7 @@ export async function buildDashboard(userId: string, persona: string): Promise<D
     const open = deals.filter((d) => d.stage !== "won" && d.stage !== "lost");
     const won = deals.filter((d) => d.stage === "won");
     isEmpty = deals.length === 0 && contacts.length === 0;
-    headline = `${open.length} open deal(s) worth ${money(open.reduce((s, d) => s + d.amountCents, 0))}.`;
+    headline = `${count(open.length, "open deal")} worth ${money(open.reduce((s, d) => s + d.amountCents, 0))}.`;
     stats = [
       { label: "Pipeline", value: money(open.reduce((s, d) => s + d.amountCents, 0)) },
       { label: "Open deals", value: String(open.length) },
@@ -66,20 +77,21 @@ export async function buildDashboard(userId: string, persona: string): Promise<D
     const tickets = await listTickets(userId);
     const open = tickets.filter((t) => t.status !== "resolved");
     isEmpty = tickets.length === 0;
-    headline = `${open.length} open ticket(s), ${open.filter((t) => t.priority === "urgent").length} urgent.`;
+    headline = `${count(open.length, "open ticket")}, ${open.filter((t) => t.priority === "urgent").length} urgent.`;
     stats = [
       { label: "Open", value: String(open.length) },
       { label: "Urgent", value: String(open.filter((t) => t.priority === "urgent").length), tone: "danger" },
+      { label: "Overdue", value: String(open.filter((t) => isOverdue(t.slaDueAt)).length), tone: "danger" },
       { label: "Resolved", value: String(tickets.length - open.length), tone: "success" },
     ];
     sections = [
-      { key: "tickets", title: "Tickets", items: tickets.map((t) => ({ id: t.id, title: t.subject, subtitle: `${t.customerName ?? "—"} · ${t.priority}`, badge: t.status, tone: t.status === "escalated" ? "danger" : t.status === "resolved" ? "success" : "default" })) },
+      { key: "tickets", title: "Tickets", items: tickets.map((t) => ({ id: t.id, title: t.subject, subtitle: [t.customerName, `${t.priority} priority`, t.status === "resolved" ? null : slaText(t.slaDueAt)].filter(Boolean).join(" · "), badge: t.status, tone: t.status === "escalated" || (t.status !== "resolved" && isOverdue(t.slaDueAt)) ? "danger" : t.status === "resolved" ? "success" : "default" })) },
     ];
   } else if (persona === "real_estate") {
     const [listings, leads, showings, leases] = await Promise.all([listListings(userId), listLeads(userId), listShowings(userId), listLeases(userId)]);
     const active = listings.filter((l) => l.status === "active" || l.status === "pending");
     isEmpty = listings.length === 0 && leads.length === 0;
-    headline = `${active.length} active listing(s), ${leads.length} lead(s), ${showings.length} showing(s).`;
+    headline = `${count(active.length, "active listing")}, ${count(leads.length, "lead")}, ${count(showings.length, "showing")}.`;
     stats = [
       { label: "Active", value: String(active.length) },
       { label: "Leads", value: String(leads.length) },
@@ -95,7 +107,7 @@ export async function buildDashboard(userId: string, persona: string): Promise<D
     const [cands, openings] = await Promise.all([listCandidates(userId), listOpenings(userId)]);
     const active = cands.filter((c) => c.stage !== "hired" && c.stage !== "rejected");
     isEmpty = cands.length === 0 && openings.length === 0;
-    headline = `${openings.filter((o) => o.status === "open").length} open role(s), ${active.length} active candidate(s).`;
+    headline = `${openings.filter((o) => o.status === "open").length} open roles, ${count(active.length, "active candidate")}.`;
     stats = [
       { label: "Open roles", value: String(openings.filter((o) => o.status === "open").length) },
       { label: "Candidates", value: String(active.length) },
@@ -120,7 +132,7 @@ export async function buildDashboard(userId: string, persona: string): Promise<D
     isEmpty = repos.length === 0 && boards.length === 0 && issues.length === 0;
 
     if (isEmpty) headline = "Connect GitHub, Trello or Jira to see your work.";
-    else headline = `${repos.length} repo(s) · ${boards.length} board(s) · ${issues.length} Jira issue(s).`;
+    else headline = `${count(repos.length, "repo")} · ${count(boards.length, "board")} · ${count(issues.length, "Jira issue")}.`;
 
     stats = [
       { label: "Repos", value: String(repos.length) },
