@@ -9,7 +9,9 @@
  */
 
 import { geminiGenerateContent, isGeminiLive, type GeminiPart, type GeminiToolFunction } from "./geminiClient";
-import { runAgentTurn } from "./agentLoop";
+import { runAgentTurn, type ToolRead } from "./agentLoop";
+import { AiCreditError } from "./geminiRequest";
+import { withAttachDecision } from "./sharing-guards";
 import { looksLikeAgentActionRequest, requestsAttachmentAnalysisOnly } from "./agent-intent";
 import { prepareAssistantAttachment } from "./attachment.service";
 import { AGENT_SYSTEM, AGENT_TOOLS } from "./prompts/agentTools";
@@ -70,6 +72,8 @@ export interface TranscribeResult {
   isLive: boolean;
 }
 
+const SPOKEN_WORDS = "Spoken words:";
+
 export async function transcribeAudio(
   audioBase64: string,
   mimeType = "audio/m4a",
@@ -78,22 +82,24 @@ export async function transcribeAudio(
   try {
     const result = await geminiGenerateContent({
       system:
-        'Transcribe the attached audio to text verbatim. Return ONLY JSON: {"text": string}.',
+        'First decide whether a person clearly speaks in the attached recording ("someoneSpeaks"). Silence, hiss and background noise are not speech. If someone speaks, "text" is exactly what they say, in the language spoken. Otherwise "text" is an empty string: never a guess. Return ONLY JSON: {"someoneSpeaks": boolean, "text": string}.',
       parts: [
         { inlineData: { mimeType, data: audioBase64 } },
-        { text: "Transcribe." },
+        { text: SPOKEN_WORDS },
       ],
       json: true,
       tier: "fast",
       thinkingBudget: 0,
       maxOutputTokens: 2048,
-      responseSchema: { type: "object", properties: { text: { type: "string" } }, required: ["text"] },
+      responseSchema: { type: "object", properties: { someoneSpeaks: { type: "boolean" }, text: { type: "string" } }, required: ["someoneSpeaks", "text"], propertyOrdering: ["someoneSpeaks", "text"] },
     });
-    const obj = JSON.parse(result.raw) as { text?: unknown };
-    const text = typeof obj.text === "string" ? obj.text.trim() : "";
-    return { text, isLive: true };
+    const obj = JSON.parse(result.raw) as { someoneSpeaks?: unknown; text?: unknown };
+    const text = typeof obj.text === "string" && obj.someoneSpeaks !== false ? obj.text.trim() : "";
+    // A silent recording can come back as the instruction itself.
+    return { text: /^(?:transcribe|spoken words)[.:]?$/i.test(text) ? "" : text, isLive: true };
   } catch (err) {
     console.error("[multimodal] transcription failed:", err);
+    if (err instanceof AiCreditError) throw err;
     throw new AppError("Voice transcription is temporarily unavailable. Try typing your request.", 503);
   }
 }
@@ -108,6 +114,8 @@ export interface AgentPlan {
   action?: { name: string; args: Record<string, unknown> };
   /** The last discovery tool that produced data, so callers can derive openable deep-links. */
   via?: { name: string; args: Record<string, unknown>; data?: unknown };
+  /** Every lookup behind the answer, for sources and cards. */
+  reads?: ToolRead[];
   isLive: boolean;
 }
 
@@ -185,7 +193,7 @@ export async function planAgentActions(params: {
    * call is returned for confirmation).
    */
   isReadOnly?: (name: string) => boolean;
-  execReadOnly?: (name: string, args: Record<string, unknown>) => Promise<{ message: string; data?: unknown }>;
+  execReadOnly?: (name: string, args: Record<string, unknown>) => Promise<{ message: string; data?: unknown; display?: unknown }>;
   validateAction?: (name: string, args: Record<string, unknown>) => Promise<string | null>;
 }): Promise<AgentPlan> {
   if (!isGeminiLive()) {
@@ -201,7 +209,7 @@ export async function planAgentActions(params: {
   if (params.attachment) {
     // Any attachment: make it the subject of the turn (the model must not ignore it).
     attachmentParts.push({ text: ATTACHMENT_DIRECTIVE });
-    const prepared = prepareAssistantAttachment(params.attachment);
+    const prepared = prepareAssistantAttachment(params.attachment, params.message);
     if (!prepared.ok) throw new AppError(prepared.message, 400);
     attachmentParts.push(...prepared.value.parts);
     attachedSheet = prepared.value.spreadsheet;
@@ -210,7 +218,7 @@ export async function planAgentActions(params: {
       toolsForTurn = toolsForTurn.filter(
         (tool) =>
           ![...DRIVE_SHEET_TOOL_NAMES, "send_bulk_email"].includes(tool.name) &&
-          (!attachmentSuppliesRecipients || !["send_gmail", "send_outlook_mail"].includes(tool.name)) &&
+          (!attachmentSuppliesRecipients || tool.name !== "send_gmail") &&
           (attachmentSuppliesRecipients || tool.name !== ATTACHED_SPREADSHEET_EMAIL_TOOL_NAME),
       );
     } else {
@@ -222,6 +230,7 @@ export async function planAgentActions(params: {
   if (params.attachment && requestsAttachmentAnalysisOnly(params.message)) {
     toolsForTurn = toolsForTurn.filter(tool => tool.name === "complete_professional_task");
   }
+  if (params.attachment) toolsForTurn = toolsForTurn.map(withAttachDecision);
 
   const userParts: GeminiPart[] = [
     {
@@ -252,7 +261,7 @@ export async function planAgentActions(params: {
       history: params.history,
       isReadOnly: params.isReadOnly ?? (() => false),
       execReadOnly: async (name, args) => {
-        const result: { message: string; data?: unknown } = await (params.execReadOnly?.(name, args) ?? Promise.resolve({ message: "" }));
+        const result: { message: string; data?: unknown; display?: unknown } = await (params.execReadOnly?.(name, args) ?? Promise.resolve({ message: "" }));
         const data = result.data as { prospects?: Record<string, unknown>[] } | undefined;
         if (name !== "search_marketing_prospects" || !Array.isArray(data?.prospects)) return result;
         const safeData = { ...data, prospects: data.prospects.map(prospect => {
@@ -268,10 +277,12 @@ export async function planAgentActions(params: {
         return await params.validateAction?.(name, args) ?? null;
       },
       looksLikeAction: looksLikeAgentActionRequest(params.message),
+      // Web research can take most of a minute.
+      timeoutMs: 80_000,
     });
     if (outcome.kind === "action") {
-      if (outcome.name === "ask_professional_question") return { answer: String(outcome.args.question), needsInput: true, isLive: true, via: outcome.via };
-      if (outcome.name === "complete_professional_task") return { answer: String(outcome.args.answer), isLive: true, via: outcome.via };
+      if (outcome.name === "ask_professional_question") return { answer: String(outcome.args.question), needsInput: true, isLive: true, via: outcome.via, reads: outcome.reads };
+      if (outcome.name === "complete_professional_task") return { answer: String(outcome.args.answer), isLive: true, via: outcome.via, reads: outcome.reads };
       if (attachedSheet && outcome.name === ATTACHED_SPREADSHEET_EMAIL_TOOL_NAME) {
         const materialized = materializeSpreadsheetEmail(
           attachedSheet,
@@ -284,9 +295,10 @@ export async function planAgentActions(params: {
       }
       return { answer: outcome.text, action: { name: outcome.name, args: outcome.args }, isLive: true };
     }
-    return { answer: outcome.text || "I need more information to continue.", needsInput: params.requireTaskResolution || undefined, isLive: true, via: outcome.via };
+    return { answer: outcome.text || "I need more information to continue.", needsInput: params.requireTaskResolution || undefined, isLive: true, via: outcome.via, reads: outcome.reads };
   } catch (err) {
     logger.warn("[multimodal] agent planning failed", { error: err instanceof Error ? err.name : "UnknownError" });
+    if (err instanceof AiCreditError) throw err;
     throw new AppError("The AI service could not finish planning. Your saved steps are retained. Try continuing again; no new action was executed.", 503);
   }
 }

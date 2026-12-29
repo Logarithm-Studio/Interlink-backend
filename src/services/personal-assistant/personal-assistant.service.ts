@@ -15,8 +15,17 @@ import {
   type GeminiPart,
   type GeminiToolFunction,
 } from "../ai/geminiClient";
+import { sharedActionHint } from "../ai/action-guards";
+import { readSteps, RUN_STEPS, runSteps, stepsReceipt, type ActionStep } from "../ai/action-steps";
 import { runAgentTurn } from "../ai/agentLoop";
 import { prepareAssistantAttachment } from "../ai/attachment.service";
+import { AiCreditError } from "../ai/geminiRequest";
+import { ANSWER_STYLE } from "../ai/prompts/answer-style";
+import { addressList, recipientCaution, withAttachDecision } from "../ai/sharing-guards";
+import { withoutCitations, withTrustedLinks } from "../web/private-details";
+import { cardsFor, type AnswerCard } from "./answer-cards";
+import { KNOWLEDGE_PROMPT, KNOWLEDGE_TOOL_NAMES, KNOWLEDGE_TOOLS, runKnowledgeTool } from "./knowledge-tools";
+import { aboutUser } from "./memory.service";
 
 // Integration services used by executeAction (function dispatch).
 // Music runs on YouTube Music (search + open a link); the YouTube Data API has no
@@ -35,11 +44,15 @@ import {
 import {
   listDriveFiles,
   createDriveDoc,
+  changeDriveAccess,
   deleteDriveFile,
-  shareDriveFile,
+  downloadDriveFile,
+  getDriveAccess,
   findDriveFile,
   uploadDriveFile,
   exportDriveFileToPdf,
+  type DriveAccess,
+  type DriveRole,
 } from "../google/drive.service";
 import { scheduleMeetMeeting } from "../google/meet.service";
 import {
@@ -50,15 +63,12 @@ import {
   getLikedVideos,
 } from "../google/youtube.service";
 import {
-  listOutlookMessages,
-  sendOutlookMail,
-  listOutlookEvents,
-  createOutlookEvent,
-  listTeamsChats,
-  sendTeamsMessage,
-  listOneDriveFiles,
-  shareOneDriveFile,
-} from "../microsoft/microsoft.service";
+  findDiscordMembers,
+  listDiscordChannels,
+  readDiscordMessages,
+  sendDiscordDirectMessage,
+  sendDiscordMessage,
+} from "../discord/discord.service";
 import { sendWhatsAppMessage } from "../whatsapp/twilio.service";
 import {
   getTaskLists,
@@ -94,9 +104,11 @@ import {
   isComposioToolName,
   isComposioReadOnlyTool,
   summarizeComposioAction,
+  zoomJoinUrl,
   connectedToolkitNames,
 } from "../composio/composio.service";
-import { getRepos as getGitHubRepos, getIssues as getGitHubIssues, getPullRequests as getGitHubPullRequests, createIssue as createGitHubIssue, listIssueAssignees, assignIssue as assignGitHubIssue } from "../pm/github.service";
+import { listIssueAssignees, assignIssue as assignGitHubIssue } from "../pm/github.service";
+import { GITHUB_PROMPT, GITHUB_READ_TOOLS, GITHUB_TOOLS, githubLinks, isGitHubTool, runGitHubTool, summarizeGitHubAction } from "../github/github-tools";
 import { getProjects as getJiraProjects, searchIssues as searchJiraIssues, createIssue as createJiraIssue, findAssignableUsers, assignIssue as assignJiraIssue } from "../jira/jira.service";
 import { getBoards as getTrelloBoards, getListsForBoard, getCardsForBoard, createCard as createTrelloCard } from "../pm/trello.service";
 
@@ -124,8 +136,9 @@ const PROFESSION_CONTEXT: Record<string, string> = {
 export const GLOBAL_AGENT_RULES = [
   "NON-NEGOTIABLE RULES:",
   "1. CAPABILITY HONESTY — Never say you 'can't' or 'lack the ability' to do something your tools CAN do.",
-  "   You can: send email, read/search mail, analyze attached images and PDFs, schedule meetings with Meet links,",
-  "   manage calendar/tasks/files/notes, message people on Slack and WhatsApp, and work across GitHub/Jira/Trello/Notion.",
+  "   You can: search the live internet and Google Maps, send email with files attached, read/search mail, analyze attached images and PDFs, schedule meetings with Meet links,",
+  "   manage calendar/tasks/files/notes, message people on Slack and WhatsApp, and work across GitHub (repositories, commits,",
+  "   file uploads, issues, code review, releases), Jira, Trello and Notion.",
   "   If an app the task needs is not connected yet, name that ONE app, offer to connect it, and STILL do everything",
   "   you can right now (draft the email, prepare the content, outline the steps). Never answer with a bare refusal.",
   "2. DEPTH — Reason the problem through properly and answer completely. For anything non-trivial, state your plan,",
@@ -152,8 +165,13 @@ export const CONNECTED_APP_ORCHESTRATION_PROMPT = [
   "- Read/list/search tools run automatically as you chain. Only the final WRITE action (create/send/post/play) is shown to the user to confirm before it executes — so keep chaining until you reach that write, then emit it.",
   "- Pick the most appropriate connected app automatically: code work maps to GitHub/Jira/Slack, planning notes to Notion/Trello/Jira, tasks to Google Tasks/Todoist/Trello/Jira, team updates to Slack, music to YouTube Music, email questions to Gmail.",
   "- People by name: when a request names a person (invite, email, DM) but not their address, call search_contacts FIRST to resolve their email/handle, then act. Do this for EACH person named.",
+  "- FILES BY EMAIL: to send the file the user attached, call send_gmail once with attachFile true. Do not upload it to Drive first. To send a file that is already in Drive, use driveFiles. Write the subject and a short message yourself; do not ask for them. Say only what the user told you: never add that the recipient asked for it, or any other made-up reason.",
+  "- DRIVE ACCESS: share_drive_file gives named people access (people, role) or opens the file to anyone with the link (visibility). When the user names a person, share with that person only. 'Public' means anyone_with_link; 'make it private' means restricted.",
   "- Act on MULTIPLES in one turn: an invite/email can go to several recipients at once (pass them all as a list), and Drive delete/share can take several files (via `names` or a `query`). Never make the user repeat themselves per person or per file.",
   "- To reach a person's Slack inbox use send_slack_dm (resolves them by name); use post_slack_message only for channels.",
+  "- Meetings: use the app the user names. 'Zoom' always means ZOOM_CREATE_A_MEETING with user_id 'me': type 1 to start a meeting now, or type 2 with start_time, timezone and duration for a later time. Never swap Zoom for Google Meet; if Zoom is not connected, say so. Use schedule_meet for Google Meet or when no app is named.",
+  "- Discord: messages are posted by the connected bot in the user's server. Use send_discord_message for a channel (list_discord_channels resolves it) and its mention field to get someone's attention. Use send_discord_dm only for a private message.",
+  GITHUB_PROMPT,
   "- Never invent IDs, repositories, channels, boards, pages, projects, issue keys, or email addresses. Use discovery tools; only ask the user when discovery genuinely cannot resolve it.",
 ].join("\n");
 
@@ -175,18 +193,17 @@ function buildNowContext(clientNow?: string, tz?: string): string {
   ].join(" ");
 }
 
-function buildSystemPrompt(persona: string): string {
+export function buildSystemPrompt(persona: string): string {
   const professionCtx = PROFESSION_CONTEXT[persona] ?? PROFESSION_CONTEXT.general;
   return `You are Interlink — the user's personal AI chief of staff. You are the reasoning brain; Interlink's tools are your hands. Your job is to understand what the user actually wants and GET IT DONE across their connected apps — not to describe what you would do.
 ${professionCtx}
 
 Apps you act on: Google Calendar, Gmail, Google Tasks, Google Drive, Google Meet, Google Fit, YouTube,
-YouTube Music, Outlook (mail + calendar), Microsoft Teams, OneDrive, WhatsApp (send only), Todoist,
-Notion, Slack, GitHub, Jira, Trello, and weather. The "Connected apps" line each turn tells you which are
+YouTube Music, WhatsApp (send only), Todoist, Discord, Notion, Slack, GitHub, Jira, Trello, and weather. The "Connected apps" line each turn tells you which are
 already authorized. If a task needs one that ISN'T connected, name it, offer to connect it, and still do
 everything you can right now — do NOT refuse the whole request.
 The user can also connect apps through Composio (Zoom, Calendly, Dropbox, Airtable, Telegram,
-Discord, HubSpot, Stripe, Linear, and more). Those tools appear as UPPER_SNAKE names prefixed with the app
+HubSpot, Stripe, Linear, and more). Those tools appear as UPPER_SNAKE names prefixed with the app
 (e.g. CALENDLY_LIST_EVENTS) and are only usable when the app is named on the
 "Connected apps" line — if it isn't there, tell the user to connect it in Settings → Connected accounts.
 For music requests, use YouTube Music (search_youtube_music) — it returns a link the app opens in YouTube Music.
@@ -199,11 +216,14 @@ How to think each turn:
 5. Then explain what you did (and what you'd do next) so the user is never left guessing.
 
 If a request is analytical rather than an app action (research, drafting, explaining, summarizing, building a
-document or a plan), just DO the work directly and thoroughly with your own reasoning — that is squarely in
-scope. Where you lack live data, be explicit about what is estimated vs. verified, and never invent figures,
+document or a plan), just DO the work directly and thoroughly — that is squarely in scope. Check facts with
+search_web instead of guessing, be explicit about what is estimated vs. verified, and never invent figures,
 sources, or links.
 
+${KNOWLEDGE_PROMPT}
+
 ${CONNECTED_APP_ORCHESTRATION_PROMPT}
+- SEVERAL ACTIONS: when a request needs more than one action, call every action tool together in the same response. The user confirms them once; independent ones run at the same time and dependent ones in order. If an action needs the result of an earlier one, write {{1.link}}, {{1.id}} or {{1.text}} in its arguments, where 1 is the position of the earlier action. Example: create_drive_doc, then post_slack_message with text 'Brief is ready: {{1.link}}'. Never leave a requested action for later or ask the user to confirm twice. If one part cannot be done, because its app is not connected or a detail is missing, still call the tools for the rest and call tell_user_left_out with them. Never drop a part silently.
 
 ${GLOBAL_AGENT_RULES}
 
@@ -222,7 +242,9 @@ Mapping examples (natural phrasing → tool):
 
 Tone: warm, sharp, and genuinely competent — like an excellent human chief of staff. Substance over brevity:
 be as thorough as the question deserves (a quick fact gets a quick answer; a real task gets a real, structured
-one). Never robotic, never childish, never padded with disclaimers, and never a one-line brush-off.`;
+one). Never robotic, never childish, never padded with disclaimers, and never a one-line brush-off.
+
+${ANSWER_STYLE}`;
 }
 
 // ─── Tool declarations ────────────────────────────────────────────────────────
@@ -340,7 +362,7 @@ export const PERSONAL_TOOLS: GeminiToolFunction[] = [
   {
     name: "create_drive_doc",
     description:
-      "Create a Google Doc — a report, memo, brief, meeting notes, proposal, summary, letter, etc. — in the user's Drive with FULL formatted content. Use this whenever the user asks you to write up, draft, produce, or SEND a document/report/file. Put the ENTIRE document body in `content` as Markdown (use #/##/### headings, - bullet lists, 1. numbered lists, **bold**); never leave it empty. The result is a real Google Doc the user can open, download as PDF or Word, or share. IMPORTANT: to SEND the finished document to someone (\"create X and send it to <email>\"), set `emailTo` to their email — this one tool creates the doc, makes it viewable, and emails them the link in a single step. Do NOT create the doc and then separately call send_gmail; use emailTo instead. Set `share: true` (without emailTo) to just make it link-shareable.",
+      "Create a Google Doc — a report, memo, brief, meeting notes, proposal, summary, letter, etc. — in the user's Drive with FULL formatted content. Use this whenever the user asks you to write up, draft, produce, or SEND a document/report/file. Put the ENTIRE document body in `content` as Markdown (use #/##/### headings, - bullet lists, 1. numbered lists, **bold**); never leave it empty. The result is a real Google Doc the user can open, download as PDF or Word, or share. IMPORTANT: to SEND the finished document to someone (\"create X and send it to <email>\"), set `emailTo` to their email — this one tool creates the doc, gives them access, and emails it to them as a PDF with the link in a single step. Do NOT create the doc and then separately call send_gmail; use emailTo instead. Set `share: true` (without emailTo) to just make it link-shareable.",
     parameters: {
       type: "object",
       properties: {
@@ -355,7 +377,7 @@ export const PERSONAL_TOOLS: GeminiToolFunction[] = [
         },
         emailTo: {
           type: "string",
-          description: "Recipient email address(es), comma-separated. When set, the doc is created, shared, and emailed to them with the link — all in one step.",
+          description: "Recipient email address(es), comma-separated. When set, the doc is created, shared with them only, and emailed to them, all in one step.",
         },
         emailSubject: { type: "string", description: "Optional subject for the email (defaults to the document title)." },
         emailBody: { type: "string", description: "Optional message to include above the document link in the email." },
@@ -381,7 +403,7 @@ export const PERSONAL_TOOLS: GeminiToolFunction[] = [
   {
     name: "share_drive_file",
     description:
-      "Create shareable 'anyone with the link' view links for one or more Google Drive files. Pass a single `name`/`fileId`, or `names` (a list), or a `query` to share every match.",
+      "Change who can open Google Drive files: give named people access, open a file to anyone with the link, make it private again, or remove people. Pass a single `name`/`fileId`, or `names` (a list), or a `query` for every match.",
     parameters: {
       type: "object",
       properties: {
@@ -389,14 +411,28 @@ export const PERSONAL_TOOLS: GeminiToolFunction[] = [
         names: { type: "array", items: { type: "string" }, description: "Several file names to share." },
         query: { type: "string", description: "Share every non-trashed file whose name contains this text." },
         fileId: { type: "string", description: "Drive file id, if already known." },
+        people: { type: "array", items: { type: "string" }, description: "Email addresses to give access to. Use this whenever the user names a person." },
+        role: { type: "string", enum: ["viewer", "commenter", "editor"], description: "What they may do. Default viewer." },
+        visibility: { type: "string", enum: ["anyone_with_link", "restricted"], description: "anyone_with_link makes it public to every holder of the link; restricted makes it private again. Leave out when only sharing with people." },
+        removePeople: { type: "array", items: { type: "string" }, description: "Email addresses whose access ends." },
+        message: { type: "string", description: "Optional note in Google's sharing email to `people`." },
       },
+      required: [],
+    },
+  },
+  {
+    name: "check_drive_access",
+    description: "See who can open a Google Drive file and with which role.",
+    parameters: {
+      type: "object",
+      properties: { name: { type: "string", description: "The file name (or part)." }, fileId: { type: "string", description: "Drive file id, if already known." } },
       required: [],
     },
   },
   {
     name: "upload_to_drive",
     description:
-      "Upload the file the user attached in this message to their Google Drive. Only call this when a file is attached. Optionally rename it.",
+      "Save the file the user attached to their Google Drive. Only when they want it stored in Drive: to email the file, use send_gmail with attachFile instead. Optionally rename it.",
     parameters: {
       type: "object",
       properties: { name: { type: "string", description: "Optional name to save the file as (defaults to its original name)." } },
@@ -405,7 +441,7 @@ export const PERSONAL_TOOLS: GeminiToolFunction[] = [
   },
   {
     name: "schedule_meet",
-    description: "Schedule a Google Calendar event with a Google Meet video link and optional email invites.",
+    description: "Schedule a Google Calendar event with a Google Meet video link and optional email invites. Google Meet only: never use this when the user asked for Zoom.",
     parameters: {
       type: "object",
       properties: {
@@ -460,13 +496,17 @@ export const PERSONAL_TOOLS: GeminiToolFunction[] = [
   {
     name: "send_gmail",
     description:
-      "Send an email from the user's Gmail to one OR MORE recipients. Pass `to` as a list of email addresses (or names to resolve via search_contacts first). Use this for any 'email X' request; supports multiple people.",
+      "Send an email from the user's Gmail to one OR MORE recipients, with files attached if needed. Pass `to` as a list of email addresses (resolve names with search_contacts first). Use this for any 'email X' request, including 'send this file/photo/document to X'.",
     parameters: {
       type: "object",
       properties: {
         to: { type: "array", items: { type: "string" }, description: "Recipient email addresses (one or many)." },
+        cc: { type: "array", items: { type: "string" }, description: "Copy recipients." },
+        bcc: { type: "array", items: { type: "string" }, description: "Hidden copy recipients." },
         subject: { type: "string" },
-        body: { type: "string" },
+        body: { type: "string", description: "The message in plain text, without Markdown." },
+        attachFile: { type: "boolean", description: "true to attach the file the user attached in this chat." },
+        driveFiles: { type: "array", items: { type: "string" }, description: "Names or ids of Google Drive files to attach. Google Docs and Slides are attached as PDF, Sheets as Excel." },
       },
       required: ["to", "subject", "body"],
     },
@@ -592,62 +632,45 @@ export const PERSONAL_TOOLS: GeminiToolFunction[] = [
     parameters: { type: "object", properties: {}, required: [] },
   },
   {
-    name: "get_outlook_inbox",
-    description: "Get recent emails from the user's Outlook (Microsoft 365) inbox.",
-    parameters: { type: "object", properties: { limit: { type: "number", description: "How many to return (default 10)." } }, required: [] },
-  },
-  {
-    name: "send_outlook_mail",
-    description: "Send an email from the user's Outlook account.",
-    parameters: {
-      type: "object",
-      properties: { to: { type: "string" }, subject: { type: "string" }, body: { type: "string" } },
-      required: ["to", "subject", "body"],
-    },
-  },
-  {
-    name: "list_outlook_events",
-    description: "List upcoming events from the user's Outlook calendar.",
-    parameters: { type: "object", properties: { limit: { type: "number" } }, required: [] },
-  },
-  {
-    name: "create_outlook_event",
-    description: "Create an event on the user's Outlook calendar with optional attendees.",
-    parameters: {
-      type: "object",
-      properties: {
-        subject: { type: "string" },
-        startTime: { type: "string", description: "ISO 8601 UTC start (e.g. 2026-07-07T09:00:00Z)." },
-        endTime: { type: "string", description: "ISO 8601 UTC end." },
-        attendees: { type: "array", items: { type: "string" } },
-        body: { type: "string", description: "Optional agenda." },
-      },
-      required: ["subject", "startTime", "endTime"],
-    },
-  },
-  {
-    name: "list_teams_chats",
-    description: "List the user's recent Microsoft Teams chats (to get a chat id to post to).",
+    name: "list_discord_channels",
+    description: "List the text channels of the user's connected Discord server.",
     parameters: { type: "object", properties: {}, required: [] },
   },
   {
-    name: "send_teams_message",
-    description: "Post a message to a Microsoft Teams chat by its id (use list_teams_chats first to resolve the id).",
+    name: "find_discord_members",
+    description: "Find people in the user's connected Discord server by name.",
+    parameters: { type: "object", properties: { query: { type: "string", description: "Start of a username or nickname." } }, required: ["query"] },
+  },
+  {
+    name: "read_discord_messages",
+    description: "Read recent messages from a channel in the user's connected Discord server.",
     parameters: {
       type: "object",
-      properties: { chatId: { type: "string" }, text: { type: "string" } },
-      required: ["chatId", "text"],
+      properties: { channel: { type: "string", description: "Channel name, e.g. general." }, limit: { type: "number", description: "How many to return (default 20)." } },
+      required: ["channel"],
     },
   },
   {
-    name: "list_onedrive_files",
-    description: "List or search the user's OneDrive files. Pass a query to search by name.",
-    parameters: { type: "object", properties: { query: { type: "string" } }, required: [] },
+    name: "send_discord_message",
+    description: "Post a message in a channel of the user's connected Discord server, optionally mentioning people so they are notified.",
+    parameters: {
+      type: "object",
+      properties: {
+        channel: { type: "string", description: "Channel name, e.g. general." },
+        text: { type: "string", description: "The message, without the mentions." },
+        mention: { type: "array", items: { type: "string" }, description: "Names of people to mention." },
+      },
+      required: ["channel", "text"],
+    },
   },
   {
-    name: "share_onedrive_file",
-    description: "Create a shareable view link for a OneDrive file by its id (use list_onedrive_files first).",
-    parameters: { type: "object", properties: { fileId: { type: "string" } }, required: ["fileId"] },
+    name: "send_discord_dm",
+    description: "Send a private Discord message to one person in the user's connected server.",
+    parameters: {
+      type: "object",
+      properties: { person: { type: "string", description: "Their Discord name." }, text: { type: "string" } },
+      required: ["person", "text"],
+    },
   },
   {
     name: "send_whatsapp_message",
@@ -769,42 +792,8 @@ export const PERSONAL_TOOLS: GeminiToolFunction[] = [
       required: ["user", "text"],
     },
   },
-  {
-    name: "list_github_repos",
-    description: "List connected GitHub repositories.",
-    parameters: { type: "object", properties: {}, required: [] },
-  },
-  {
-    name: "list_github_issues",
-    description: "List open GitHub issues for a repository.",
-    parameters: {
-      type: "object",
-      properties: { repo: { type: "string", description: "Repository as owner/name." } },
-      required: ["repo"],
-    },
-  },
-  {
-    name: "list_github_pull_requests",
-    description: "List open GitHub pull requests for a repository.",
-    parameters: {
-      type: "object",
-      properties: { repo: { type: "string", description: "Repository as owner/name." } },
-      required: ["repo"],
-    },
-  },
-  {
-    name: "create_github_issue",
-    description: "Create a GitHub issue in a repository.",
-    parameters: {
-      type: "object",
-      properties: {
-        repo: { type: "string", description: "Repository as owner/name." },
-        title: { type: "string" },
-        body: { type: "string" },
-      },
-      required: ["repo", "title"],
-    },
-  },
+  ...GITHUB_TOOLS,
+  ...KNOWLEDGE_TOOLS,
   {
     name: "list_jira_projects",
     description: "List connected Jira projects.",
@@ -893,8 +882,6 @@ export interface OpenLink {
     | "google-drive"
     | "youtube"
     | "youtube-music"
-    | "outlook"
-    | "onedrive"
     | "web";
   /** Rich-card fields (used for music results): artwork + a secondary line (artist/channel). */
   thumbnail?: string;
@@ -912,6 +899,8 @@ export interface PersonalCommandResult {
     summary: string;
     needsConfirm: boolean;
   } | null;
+  /** Places, sources, pictures and records behind the answer. */
+  cards?: AnswerCard[];
   /** Deep-link targets surfaced from any tool that ran this turn. */
   links?: OpenLink[];
   /** The conversation this turn was written to (new when the client sent none). */
@@ -956,9 +945,7 @@ export async function connectedAppsSummary(userId: string): Promise<string> {
   try {
     const integrations = await listIntegrationsForUser(userId);
     for (const i of integrations.filter((x) => x.status === "active")) {
-      // One Microsoft connection unlocks several surfaces — name them so the model knows.
-      if (i.provider === "microsoft") apps.push("Outlook (mail + calendar)", "Microsoft Teams", "OneDrive");
-      else apps.push(i.provider);
+      if (i.provider !== "microsoft") apps.push(i.provider);
     }
   } catch (err) {
     logger.warn("[personal-assistant] connectedAppsSummary failed", { err: String(err) });
@@ -1077,13 +1064,17 @@ export async function getConversationMessages(
 /** Saved so the user sees it, but never fed back: the model would repeat it as its own answer. */
 const AI_UNAVAILABLE_ANSWER = "I ran into a problem reaching the AI service. Please try again in a moment.";
 
+function unavailableAnswer(err: unknown): string {
+  return err instanceof AiCreditError ? err.message : AI_UNAVAILABLE_ANSWER;
+}
+
 async function getConversationTurns(userId: string, conversationId: string, limit = 8): Promise<PersonalChatTurn[]> {
   try {
     const res = await query<{ role: "user" | "assistant"; content: string }>(
       `SELECT role, content FROM personal_chat_messages
-        WHERE user_id = $1 AND conversation_id = $2 AND content <> $4
+        WHERE user_id = $1 AND conversation_id = $2 AND content <> ALL($4::text[])
         ORDER BY created_at DESC LIMIT $3`,
-      [userId, conversationId, limit, AI_UNAVAILABLE_ANSWER],
+      [userId, conversationId, limit, [AI_UNAVAILABLE_ANSWER, AiCreditError.MESSAGE]],
     );
     return res.rows.reverse().map((r) => ({ role: r.role, content: r.content }));
   } catch {
@@ -1097,10 +1088,12 @@ export interface ExecuteContext {
   /** Caller's current coordinates, used by location-aware actions (weather). */
   lat?: number;
   lon?: number;
-  /** A file the user attached this turn — used by upload_to_drive (base64, no data: prefix). */
+  /** The file the user attached, for uploads to Drive or GitHub (base64, no data: prefix). */
   attachment?: { base64: string; mimeType: string; name: string };
   /** Caller's IANA timezone — anchors scheduled events to their real local time. */
   tz?: string;
+  /** What the user typed in this conversation, for checks on searches and remembered facts. */
+  userMessages?: string[];
 }
 
 export interface ExecuteResult {
@@ -1109,6 +1102,17 @@ export interface ExecuteResult {
   data?: unknown;
   /** Deep-link targets the app can open after this action ran. */
   links?: OpenLink[];
+  /** What the app shows with an answer, such as places and sources. Not sent to the model. */
+  display?: unknown;
+  /** Set by lookups whose text already is the complete reply. */
+  finalAnswer?: string;
+}
+
+/** What a changed Drive file's access is now, in words. */
+function accessText(access: DriveAccess): string {
+  const people = access.people.filter((person) => person.role !== "owner").map((person) => `${person.email} (${person.role})`);
+  const open = access.anyoneWithLink ? `Anyone with the link can open it as ${access.anyoneWithLink}.` : "Only people it is shared with can open it.";
+  return people.length ? `${open} Shared with ${people.join(", ")}.` : open;
 }
 
 /**
@@ -1197,20 +1201,16 @@ export function deriveOpenLinks(
     }
     case "create_youtube_playlist":
       return str(d.url) ? [{ label: "Open playlist", url: str(d.url), app: "youtube" }] : [];
-    case "share_onedrive_file": {
-      const link = str((d as { link?: unknown }).link);
-      return link ? [{ label: "Open shared file", url: link, app: "onedrive" }] : [];
+    case "ZOOM_CREATE_A_MEETING": {
+      const url = zoomJoinUrl(data);
+      return url ? [{ label: "Open Zoom meeting", url, app: "web" }] : [];
     }
     case "search_youtube":
       return ytList("youtube");
     case "search_youtube_music":
       return ytList("youtube-music");
-    case "create_github_issue": {
-      const url = str((d as { htmlUrl?: unknown; url?: unknown }).htmlUrl) || str((d as { url?: unknown }).url);
-      return url ? [{ label: "Open issue", url, app: "web" }] : [];
-    }
     default:
-      return [];
+      return isGitHubTool(name) ? githubLinks(data).map((link) => ({ ...link, app: "web" as const })) : [];
   }
 }
 
@@ -1542,23 +1542,20 @@ export async function executeAction(
           String(args.name ?? "Untitled document"),
           typeof args.content === "string" ? args.content : undefined,
         );
-        const emailTo = toEmailList(args.emailTo);
-        // A private link is useless to an external recipient, so emailing forces a share.
-        const shouldShare = args.share === true || emailTo.length > 0;
+        const emailTo = addressList(args.emailTo);
         let link = doc.webViewLink;
         let shared = false;
-        if (shouldShare && doc.id) {
+        if (args.share === true && doc.id) {
           try {
-            const shareLink = await shareDriveFile(userId, doc.id);
-            if (shareLink) link = shareLink;
+            link = (await changeDriveAccess(userId, doc.id, { visibility: "anyone_with_link" })).link || link;
             shared = true;
           } catch {
             /* sharing failed — fall back to the private link */
           }
         }
 
-        // If asked to send it, email it in the same step (no separate send_gmail) — with the
-        // document attached as a PDF, plus the link in the body as a fallback.
+        // If asked to send it, email it in the same step (no separate send_gmail) with the document
+        // attached as a PDF. Only the recipients get access to the live document, never everyone.
         let emailNote = "";
         if (emailTo.length > 0) {
           const fromEmail = await getPrimaryGoogleEmail(userId);
@@ -1567,23 +1564,23 @@ export async function executeAction(
           } else {
             const subject = String(args.emailSubject ?? "").trim() || doc.name;
             const preamble = String(args.emailBody ?? "").trim();
-            // Export the Doc to a real PDF and attach it. If export fails, still send the link.
-            let attachments: { filename: string; mimeType: string; base64: string }[] | undefined;
-            if (doc.id) {
+            const [attachments, canOpen] = await Promise.all([
+              exportDriveFileToPdf(userId, doc.id)
+                .then((base64) => [{ filename: `${doc.name}.pdf`, mimeType: "application/pdf", base64 }])
+                .catch((err) => { logger.warn("[create_drive_doc] PDF export failed", { err: err instanceof Error ? err.name : "UnknownError" }); return undefined; }),
+              shared || changeDriveAccess(userId, doc.id, { people: emailTo, notify: false }).then(() => true).catch(() => false),
+            ]);
+            if (!attachments && !canOpen) {
+              emailNote = " — but it could not be attached or shared, so no email was sent";
+            } else {
+              const intro = preamble || `Hi,\n\nPlease find "${doc.name}" ${attachments ? "attached" : "at the link below"}.`;
+              const body = canOpen ? `${intro}\n\n${link}` : intro;
               try {
-                const pdfBase64 = await exportDriveFileToPdf(userId, doc.id);
-                if (pdfBase64) attachments = [{ filename: `${doc.name}.pdf`, mimeType: "application/pdf", base64: pdfBase64 }];
+                await sendAutomatedGmailMessage({ userId, fromEmail, toEmail: emailTo.join(", "), subject, body, attachments });
+                emailNote = ` and emailed it to ${emailTo.join(", ")}${attachments ? " with the PDF attached" : ""}`;
               } catch (err) {
-                console.error("[create_drive_doc] PDF export failed:", err instanceof Error ? err.message : err);
+                emailNote = ` — the doc was created but the email to ${emailTo.join(", ")} failed (${err instanceof Error ? err.message : "unknown error"})`;
               }
-            }
-            const attachedPhrase = attachments ? ' (PDF attached below).' : ':';
-            const body = `${preamble ? `${preamble}\n\n` : `Hi,\n\nPlease find the document "${doc.name}" attached${attachedPhrase}\n\n`}${link}\n\nSent via Interlink.`;
-            try {
-              await sendAutomatedGmailMessage({ userId, fromEmail, toEmail: emailTo.join(", "), subject, body, attachments });
-              emailNote = ` and emailed it to ${emailTo.join(", ")}${attachments ? " with the PDF attached" : ""}`;
-            } catch (err) {
-              emailNote = ` — the doc was created but the email to ${emailTo.join(", ")} failed (${err instanceof Error ? err.message : "unknown error"})`;
             }
           }
         }
@@ -1595,6 +1592,11 @@ export async function executeAction(
           data: doc,
           links: link ? [{ app: "google-drive", url: link, label: "Open document" }] : undefined,
         };
+      }
+      case "check_drive_access": {
+        const target = await resolveDriveFileId(userId, args);
+        if (!target) return { ok: false, message: "I could not find that file in Google Drive." };
+        return { ok: true, message: `"${target.name}": ${accessText(await getDriveAccess(userId, target.id))}` };
       }
       case "delete_drive_file": {
         const targets = await resolveDriveTargets(userId, args);
@@ -1612,19 +1614,24 @@ export async function executeAction(
       case "share_drive_file": {
         const targets = await resolveDriveTargets(userId, args);
         if (targets.length === 0) return { ok: false, message: "Tell me which Drive file(s) to share (by name), or find them first." };
-        const shared: { name: string; webViewLink: string }[] = [];
-        for (const t of targets) {
-          const link = await shareDriveFile(userId, t.id);
-          shared.push({ name: t.name, webViewLink: link });
+        const people = addressList(args.people);
+        const removePeople = addressList(args.removePeople);
+        const asked = args.visibility === "restricted" || args.visibility === "anyone_with_link" ? args.visibility : undefined;
+        const role = ["viewer", "commenter", "editor"].includes(String(args.role)) ? (args.role as DriveRole) : "viewer";
+        const changed: { name: string; webViewLink: string; access: string }[] = [];
+        for (const target of targets) {
+          const access = await changeDriveAccess(userId, target.id, {
+            people, role, removePeople,
+            // Asking only for a link has always meant a link that others can open.
+            visibility: asked ?? (people.length || removePeople.length ? undefined : "anyone_with_link"),
+            message: String(args.message ?? "").trim() || undefined,
+          });
+          changed.push({ name: target.name, webViewLink: access.link, access: accessText(access) });
         }
-        const lines = shared.map((s) => `- ${s.name}: ${s.webViewLink}`).join("\n");
         return {
           ok: true,
-          message:
-            shared.length === 1
-              ? `Anyone with this link can now view "${shared[0].name}": ${shared[0].webViewLink}`
-              : `Shared ${shared.length} files (anyone with the link can view):\n${lines}`,
-          data: shared,
+          message: changed.map((file) => `${changed.length > 1 ? "- " : ""}[${file.name}](${file.webViewLink}): ${file.access}`).join("\n"),
+          data: changed,
         };
       }
       case "upload_to_drive": {
@@ -1696,27 +1703,30 @@ export async function executeAction(
         await addToYouTubePlaylist(userId, playlistId, videoId);
         return { ok: true, message: "Added the video to your playlist." };
       }
-      case "get_outlook_inbox": {
-        const messages = await listOutlookMessages(userId, args.limit ? Number(args.limit) : 10);
-        const message = linesOrNone(messages, (m) => `- ${m.subject} — ${m.from}`, "No Outlook messages found.", 10);
-        return { ok: true, message, data: messages };
-      }
-      case "send_outlook_mail": {
-        const recipients = toEmailList(args.to);
-        if (recipients.length === 0) return { ok: false, message: "Recipient email is required." };
-        await sendOutlookMail(userId, { to: recipients.join(", "), subject: String(args.subject ?? ""), body: String(args.body ?? "") });
-        return { ok: true, message: `Sent an Outlook email to ${recipients.join(", ")}.` };
-      }
       case "send_gmail": {
-        const recipients = toEmailList(args.to);
+        const recipients = addressList(args.to);
         if (recipients.length === 0) return { ok: false, message: "Who should I send this to? Give me an email or a name to look up." };
         const subject = String(args.subject ?? "").trim();
         const body = String(args.body ?? "").trim();
         if (!subject || !body) return { ok: false, message: "I need a subject and a message body to send the email." };
+        const wantsAttached = args.attachFile === true || Boolean(args.attachmentName);
+        if (wantsAttached && !ctx.attachment?.base64) return { ok: false, message: "The file is no longer attached, so nothing was sent. Attach it again and retry." };
         const fromEmail = await getPrimaryGoogleEmail(userId);
         if (!fromEmail) return { ok: false, message: "I couldn't resolve your Gmail address. Reconnect Google in Connected Accounts." };
-        await sendAutomatedGmailMessage({ userId, fromEmail, toEmail: recipients.join(", "), subject, body });
-        return { ok: true, message: `Sent your email to ${recipients.join(", ")}.` };
+        const wanted = Array.isArray(args.driveFiles) ? args.driveFiles.map(String).filter(Boolean).slice(0, 10) : [];
+        const attachments = [
+          ...(wantsAttached ? [{ filename: ctx.attachment!.name, mimeType: ctx.attachment!.mimeType, base64: ctx.attachment!.base64 }] : []),
+          ...(await Promise.all(wanted.map((file) => downloadDriveFile(userId, file, "file")))).map((file) => ({ filename: file.name, mimeType: file.mimeType, base64: file.base64 })),
+        ];
+        // Gmail refuses messages over 25 MB, and base64 makes files a third larger.
+        if (attachments.reduce((total, file) => total + file.base64.length, 0) > 24 * 1024 * 1024) {
+          return { ok: false, message: "Those files are too large for one email (about 18 MB in total). Nothing was sent. Share a Drive link instead." };
+        }
+        const cc = addressList(args.cc);
+        const bcc = addressList(args.bcc);
+        await sendAutomatedGmailMessage({ userId, fromEmail, toEmail: recipients.join(", "), cc: cc.join(", ") || undefined, bcc: bcc.join(", ") || undefined, subject, body, attachments });
+        const files = attachments.map((file) => file.filename).join(", ");
+        return { ok: true, message: `Sent "${subject}" to ${[...recipients, ...cc, ...bcc].join(", ")}${files ? ` with ${files} attached` : ""}.` };
       }
       case "list_spreadsheets": {
         const sheets = await listSpreadsheets(userId);
@@ -1751,44 +1761,29 @@ export async function executeAction(
         const message = linesOrNone(contacts, (c) => `- ${c.name} <${c.email}>`, "No saved contacts found.", 15);
         return { ok: true, message, data: contacts };
       }
-      case "list_outlook_events": {
-        const events = await listOutlookEvents(userId, args.limit ? Number(args.limit) : 10);
-        const message = linesOrNone(events, (e) => `- ${e.subject}${e.start ? ` — ${e.start}` : ""}`, "No Outlook events found.", 10);
-        return { ok: true, message, data: events };
+      case "list_discord_channels": {
+        const channels = await listDiscordChannels(userId);
+        return { ok: true, message: linesOrNone(channels, (channel) => `- #${channel.name}`, "No Discord channels found.", 40), data: channels };
       }
-      case "create_outlook_event": {
-        const attendees = toEmailList(args.attendees);
-        const ev = await createOutlookEvent(userId, {
-          subject: String(args.subject ?? "Meeting"),
-          startTime: String(args.startTime ?? ""),
-          endTime: String(args.endTime ?? ""),
-          attendees,
-          body: args.body ? String(args.body) : undefined,
+      case "find_discord_members": {
+        const members = await findDiscordMembers(userId, String(args.query ?? ""));
+        return { ok: true, message: linesOrNone(members, (member) => `- ${member.name} (${member.username})`, "Nobody with that name is in the Discord server.", 10), data: members };
+      }
+      case "read_discord_messages": {
+        const messages = await readDiscordMessages(userId, String(args.channel ?? ""), args.limit ? Number(args.limit) : 20);
+        return { ok: true, message: linesOrNone(messages, (item) => `- ${item.author}: ${item.content || "(no text)"}`, "No messages in that Discord channel.", 50), data: messages };
+      }
+      case "send_discord_message": {
+        const sent = await sendDiscordMessage(userId, {
+          channel: String(args.channel ?? ""),
+          text: String(args.text ?? ""),
+          mention: Array.isArray(args.mention) ? args.mention.map(String) : [],
         });
-        return { ok: true, message: `Created Outlook event "${ev.subject}"${attendees?.length ? ` and invited ${attendees.length} attendee(s)` : ""}.`, data: ev };
+        return { ok: true, message: `Posted in #${sent.channel} on Discord${sent.mentioned.length ? ` and mentioned ${sent.mentioned.join(", ")}` : ""}.` };
       }
-      case "list_teams_chats": {
-        const chats = await listTeamsChats(userId);
-        const message = linesOrNone(chats, (c) => `- ${c.topic} (${c.id})`, "No Teams chats found.", 15);
-        return { ok: true, message, data: chats };
-      }
-      case "send_teams_message": {
-        const chatId = String(args.chatId ?? "").trim();
-        const text = String(args.text ?? "").trim();
-        if (!chatId || !text) return { ok: false, message: "Teams chatId and text are required." };
-        await sendTeamsMessage(userId, chatId, text);
-        return { ok: true, message: "Posted the message to Teams." };
-      }
-      case "list_onedrive_files": {
-        const files = await listOneDriveFiles(userId, args.query ? String(args.query) : undefined);
-        const message = linesOrNone(files, (f) => `- ${f.name}${f.webUrl ? ` (${f.webUrl})` : ""}`, "No OneDrive files found.", 12);
-        return { ok: true, message, data: files };
-      }
-      case "share_onedrive_file": {
-        const fileId = String(args.fileId ?? "").trim();
-        if (!fileId) return { ok: false, message: "OneDrive fileId is required." };
-        const link = await shareOneDriveFile(userId, fileId);
-        return { ok: true, message: link ? `Share link: ${link}` : "Created a share link.", data: { link } };
+      case "send_discord_dm": {
+        const sent = await sendDiscordDirectMessage(userId, { person: String(args.person ?? ""), text: String(args.text ?? "") });
+        return { ok: true, message: `Sent a private Discord message to ${sent.person}.` };
       }
       case "send_whatsapp_message": {
         const to = String(args.to ?? "").trim();
@@ -1962,34 +1957,6 @@ export async function executeAction(
         const sent = await sendSlackDirectMessage(userId, person, text);
         return { ok: true, message: `Sent a direct message to ${sent.to} on Slack.` };
       }
-      case "list_github_repos": {
-        const repos = await getGitHubRepos(userId);
-        const message = linesOrNone(repos, (r) => `- ${r.fullName} - ${r.openIssues} open issues`, "No GitHub repositories found.", 12);
-        return { ok: true, message, data: repos };
-      }
-      case "list_github_issues": {
-        const repoParts = splitRepo(args.repo);
-        if (!repoParts) return { ok: false, message: "Specify a GitHub repo as owner/name." };
-        const issues = await getGitHubIssues(userId, repoParts.owner, repoParts.repo);
-        const message = linesOrNone(issues, (i) => `- #${i.number} ${i.title}`, "No open GitHub issues found.");
-        return { ok: true, message, data: issues };
-      }
-      case "list_github_pull_requests": {
-        const repoParts = splitRepo(args.repo);
-        if (!repoParts) return { ok: false, message: "Specify a GitHub repo as owner/name." };
-        const prs = await getGitHubPullRequests(userId, repoParts.owner, repoParts.repo);
-        const message = linesOrNone(prs, (p) => `- #${p.number} ${p.title} (${p.author})`, "No open GitHub pull requests found.");
-        return { ok: true, message, data: prs };
-      }
-      case "create_github_issue": {
-        const repoParts = splitRepo(args.repo);
-        if (!repoParts) return { ok: false, message: "Specify a GitHub repo as owner/name." };
-        const issue = await createGitHubIssue(userId, repoParts.owner, repoParts.repo, {
-          title: String(args.title ?? "").trim(),
-          body: args.body ? String(args.body) : undefined,
-        });
-        return { ok: true, message: `Created GitHub issue #${issue.number}: ${issue.title}.`, data: issue };
-      }
       case "list_github_assignees": {
         const repo = splitRepo(args.repo);
         if (!repo) return { ok: false, message: "Specify the repository as owner/name." };
@@ -2063,7 +2030,7 @@ export async function executeAction(
       case "search_gmail_messages": {
         const result = await listGmailMailboxMessages({
           userId,
-          mailbox: "inbox",
+          mailbox: name === "search_gmail_messages" ? "all" : "inbox",
           maxResults: args.limit ? Number(args.limit) : 10,
           query: args.query ? String(args.query) : undefined,
         });
@@ -2080,6 +2047,18 @@ export async function executeAction(
         // Not a native tool. Composio-brokered tools (HubSpot, Stripe, Linear, …) are
         // UPPER_SNAKE slugs and are dispatched to Composio rather than dead-ending here.
         if (isComposioToolName(name)) return executeComposioTool(userId, name, args);
+        if (isGitHubTool(name)) return await runGitHubTool(userId, name, args, ctx.attachment);
+        if (KNOWLEDGE_TOOL_NAMES.has(name)) return await runKnowledgeTool(userId, name, args, ctx);
+        if (name === RUN_STEPS) {
+          const steps = readSteps(args);
+          if (!steps) return { ok: false, message: "Those steps could not be read. Nothing was run. Ask again." };
+          const results = await runSteps(steps, async (step, stepArgs) => {
+            const result = await executeAction(userId, step, stepArgs, ctx);
+            return { ...result, links: [...(result.links ?? []), ...deriveOpenLinks(step, stepArgs, result.data)] };
+          });
+          const links = results.flatMap((result) => (result.links ?? []) as OpenLink[]);
+          return { ok: results.every((result) => result.ok), message: stepsReceipt(steps, results), links: links.filter((link, index) => links.findIndex((other) => other.url === link.url) === index).slice(0, 8) };
+        }
         return { ok: false, message: `Action "${name}" isn't supported yet.` };
     }
   } catch (err) {
@@ -2089,6 +2068,11 @@ export async function executeAction(
 }
 
 // ─── Command (function-calling) ───────────────────────────────────────────────
+
+/** One step's summary, with references to earlier results in plain words. */
+function summarizeStep(step: ActionStep): string {
+  return summarizeAction(step.name, step.args).replace(/\{\{\s*(\d+)\.(link|id|text)\s*\}\}/g, (_match, number: string, part: string) => `the ${part === "id" ? "file" : part} from step ${number}`);
+}
 
 export function summarizeAction(name: string, args: Record<string, unknown>): string {
   switch (name) {
@@ -2105,10 +2089,6 @@ export function summarizeAction(name: string, args: Record<string, unknown>): st
     case "add_notion_database_row": return `Add "${args.title ?? "a row"}" to a Notion database`;
     case "list_slack_channels": return "List Slack channels";
     case "post_slack_message": return `Post a message to Slack`;
-    case "list_github_repos": return "List GitHub repositories";
-    case "list_github_issues": return `List GitHub issues in ${args.repo ?? "a repo"}`;
-    case "list_github_pull_requests": return `List GitHub pull requests in ${args.repo ?? "a repo"}`;
-    case "create_github_issue": return `Create GitHub issue "${args.title ?? ""}"`;
     case "assign_github_issue": return `Assign ${args.repo} issue #${args.issueNumber} to ${args.assignee}.`;
     case "assign_jira_issue": return `Assign Jira issue ${args.issueKey} to account ${args.accountId}.`;
     case "list_jira_projects": return "List Jira projects";
@@ -2127,8 +2107,19 @@ export function summarizeAction(name: string, args: Record<string, unknown>): st
         ? `Create document "${args.name ?? ""}" and email it to ${to.join(", ")}`
         : `Create Google Doc "${args.name ?? ""}"`;
     }
-    case "delete_drive_file": return `Delete Drive file ${args.name ? `"${args.name}"` : ""}`.trim();
-    case "share_drive_file": return `Share Drive file ${args.name ? `"${args.name}"` : ""}`.trim();
+    case "delete_drive_file": return `Delete from Google Drive: ${(Array.isArray(args.names) && args.names.length ? args.names : [args.name ?? "the selected file"]).join(", ")}`;
+    case "share_drive_file": {
+      const files = (Array.isArray(args.names) ? args.names.map(String) : [args.name]).filter(Boolean).map((file) => `"${file}"`).join(", ") || (args.query ? `every file matching "${args.query}"` : "the selected file");
+      const people = addressList(args.people);
+      const removed = addressList(args.removePeople);
+      const parts = [
+        people.length && `share it with ${people.join(", ")} as ${args.role ?? "viewer"}`,
+        args.visibility === "restricted" && "make it private",
+        (args.visibility === "anyone_with_link" || (!people.length && !removed.length && args.visibility !== "restricted")) && `let anyone with the link open it as ${args.role ?? "viewer"}`,
+        removed.length && `remove ${removed.join(", ")}`,
+      ].filter(Boolean).join(", and ");
+      return `Google Drive, ${files}: ${parts}`;
+    }
     case "upload_to_drive": return `Upload ${args.name ? `"${args.name}"` : "the attached file"} to Google Drive`;
     case "schedule_meet": return `Schedule a Google Meet "${args.title ?? ""}"`;
     case "search_youtube": return `Search YouTube for "${args.query ?? ""}"`;
@@ -2137,9 +2128,14 @@ export function summarizeAction(name: string, args: Record<string, unknown>): st
     case "get_youtube_liked": return "List liked YouTube videos";
     case "create_youtube_playlist": return `Create YouTube playlist "${args.title ?? ""}"`;
     case "add_to_youtube_playlist": return "Add a video to a YouTube playlist";
-    case "get_outlook_inbox": return "Check Outlook inbox";
-    case "send_outlook_mail": return `Send an Outlook email to ${toEmailList(args.to).join(", ") || "a recipient"}`;
-    case "send_gmail": return `Email ${toEmailList(args.to).join(", ") || "a recipient"}: "${args.subject ?? ""}"`;
+    case "send_gmail": {
+      const files = [args.attachmentName, ...(Array.isArray(args.driveFiles) ? args.driveFiles : [])].filter(Boolean).join(", ");
+      return `Email ${addressList(args.to).join(", ") || "a recipient"}: "${args.subject ?? ""}"${files ? `, with ${files} attached` : ""}`;
+    }
+    case RUN_STEPS: {
+      const steps = readSteps(args) ?? [];
+      return `Do ${steps.length} things:\n${steps.map((step, index) => `${index + 1}. ${summarizeStep(step)}`).join("\n")}`;
+    }
     case "list_spreadsheets": return "List your Google Sheets";
     case "read_sheet": return "Read a Google Sheet";
     case "send_bulk_email_from_sheet":
@@ -2176,18 +2172,21 @@ export function summarizeAction(name: string, args: Record<string, unknown>): st
     case "list_contacts": return "List contacts";
     case "list_slack_users": return "List Slack members";
     case "send_slack_dm": return `DM ${args.user ?? "someone"} on Slack`;
-    case "list_outlook_events": return "List Outlook calendar events";
-    case "create_outlook_event": return `Create Outlook event "${args.subject ?? ""}"`;
-    case "list_teams_chats": return "List Teams chats";
-    case "send_teams_message": return "Post a message to Teams";
-    case "list_onedrive_files": return `Search OneDrive${args.query ? ` for "${args.query}"` : ""}`;
-    case "share_onedrive_file": return "Create a OneDrive share link";
+    case "list_discord_channels": return "List Discord channels";
+    case "find_discord_members": return `Find "${args.query ?? ""}" on Discord`;
+    case "read_discord_messages": return `Read Discord messages in ${args.channel ?? "a channel"}`;
+    case "send_discord_message": {
+      const people = Array.isArray(args.mention) && args.mention.length ? `, mentioning ${args.mention.join(", ")}` : "";
+      return `Post in ${args.channel ?? "a channel"} on Discord${people}.`;
+    }
+    case "send_discord_dm": return `Send ${args.person ?? "someone"} a private Discord message.`;
     case "send_whatsapp_message": return `Send a WhatsApp message to ${args.to ?? "a number"}`;
     case "search_gmail_messages": return `Search Gmail for "${args.query ?? ""}"`;
     case "get_gmail_inbox": return "Check Gmail inbox";
     default:
       // Composio-brokered tool — build the confirmation text from its slug + args.
       if (isComposioToolName(name)) return summarizeComposioAction(name, args);
+      if (isGitHubTool(name)) return summarizeGitHubAction(name, args);
       return `Run ${name}`;
   }
 }
@@ -2200,10 +2199,6 @@ export const READ_ONLY_ACTIONS = new Set([
   "search_youtube_music",
   "list_youtube_playlists",
   "get_youtube_liked",
-  "get_outlook_inbox",
-  "list_outlook_events",
-  "list_teams_chats",
-  "list_onedrive_files",
   "get_gmail_inbox",
   "search_gmail_messages",
   "list_spreadsheets",
@@ -2216,11 +2211,14 @@ export const READ_ONLY_ACTIONS = new Set([
   "list_notion_databases",
   "list_slack_channels",
   "list_slack_users",
+  "list_discord_channels",
+  "find_discord_members",
+  "read_discord_messages",
   "search_contacts",
   "list_contacts",
-  "list_github_repos",
-  "list_github_issues",
-  "list_github_pull_requests",
+  ...GITHUB_READ_TOOLS,
+  ...KNOWLEDGE_TOOL_NAMES,
+  "check_drive_access",
   "list_jira_projects",
   "search_jira_issues",
   "list_trello_boards",
@@ -2237,8 +2235,10 @@ export function isReadOnlyAction(name: string): boolean {
 
 export interface CommandOptions {
   image?: { mimeType: string; data: string };
-  /** A non-image file the user attached (held for upload_to_drive; name told to the model). */
+  /** The file attached to this message. */
   attachment?: { base64: string; mimeType: string; name: string };
+  /** Name of a file from an earlier message that the app still holds and can send with an action. */
+  heldFileName?: string;
   /** Caller's coordinates for location-aware tools (weather). */
   lat?: number;
   lon?: number;
@@ -2252,7 +2252,7 @@ export interface CommandOptions {
 // Verbs and app names that signal the user wants an action, not a chat answer.
 // Used to decide whether a prose-only Gemini reply deserves a forced-tool retry.
 const ACTION_INTENT_PATTERN =
-  /\b(play|pause|skip|resume|next|previous|create|add|make|new|list|show|get|find|search|read|post|send|open|schedule|remind|check|draft|write|log|update|assign|move)\b|\b(youtube|todoist|notion|slack|github|jira|trello|gmail|calendar|weather|fitness|task|song|track|playlist|issue|pull request|pr|card|board|channel|note|page|email)\b/i;
+  /\b(play|pause|skip|resume|next|previous|create|add|make|new|list|show|get|find|search|read|post|send|open|schedule|remind|check|draft|write|log|update|assign|move|commit|push|upload|delete|remove|merge|review|fork|run|launch|deploy|start)\b|\b(youtube|todoist|notion|slack|github|jira|trello|gmail|calendar|weather|fitness|task|song|track|playlist|issue|pull request|pr|card|board|channel|note|page|email)\b/i;
 
 function looksLikeActionRequest(message: string): boolean {
   return ACTION_INTENT_PATTERN.test(message);
@@ -2264,11 +2264,23 @@ function looksLikeActionRequest(message: string): boolean {
  * A prompt rule alone does NOT stop this — verified live: Gemini happily invents a business
  * card's contents and emails it. So we hard-block it in code before the model ever runs.
  */
-const ATTACHMENT_REFERENCE_RE =
-  /\b(?:this|that|the|attached|uploaded|following)\s+(?:photo|image|picture|pic|screenshot|file|document|doc|pdf|receipt|invoice|card|scan)\b|\battachment\b/i;
+const FILE_WORD = "(?:photo|image|picture|pic|screenshot|file|document|doc|pdf|receipt|invoice|card|scan)";
+const THIS_FILE_RE = new RegExp(`\\b(?:this|attached|uploaded|following)\\s+${FILE_WORD}\\b|\\battachment\\b`, "i");
+/** "the invoice", but not "the invoice for my car": what follows says which file they mean. */
+const THAT_FILE_RE = new RegExp(`\\b(?:that|the)\\s+${FILE_WORD}\\b(?!\\s+(?:for(?!\\s+me\\b)|from|about|of|that|which|i|we)\\b)`, "i");
+const JUST_ATTACHED_RE = /\bi(?:['’]ve|\s+have)?\s+(?:just\s+)?(?:attached|uploaded)\b/i;
+/** They are asking for a file, not pointing at one. */
+const LOOK_FOR_FILE_RE = /\b(?:find|search|look\s+(?:for|up)|where(?:'s|\s+is)?|get\s+me|show\s+me|fetch|locate)\b/i;
+/** The file is one they already have: in Drive or mail, named, or made earlier in this chat. */
+const EXISTING_FILE_RE = /\b(?:drive|gmail|inbox|e-?mails?\s+from|from\s+my|named|called|titled)\b|["“][^"”]+["”]|\b[\w-]+\.(?:pdf|docx?|xlsx?|pptx?|csv|txt|md|png|jpe?g|zip)\b/i;
+const ACT_ON_FILE_RE = /\b(?:share|send|e-?mail|delete|open|rename|move|edit|update|unshare|make|publish)\b/i;
 
-export function mentionsMissingAttachment(message: string, hasAttachment: boolean): boolean {
-  return !hasAttachment && ATTACHMENT_REFERENCE_RE.test(message);
+export function mentionsMissingAttachment(message: string, hasAttachment: boolean, inConversation = false): boolean {
+  if (hasAttachment) return false;
+  if (THIS_FILE_RE.test(message)) return !/\battachments?\b[^.?!]*\b(?:in|of|from|to)\b[^.?!]*\be?-?mails?\b/i.test(message);
+  if (JUST_ATTACHED_RE.test(message)) return !EXISTING_FILE_RE.test(message);
+  if (!THAT_FILE_RE.test(message) || LOOK_FOR_FILE_RE.test(message)) return false;
+  return !EXISTING_FILE_RE.test(message) && !(inConversation && ACT_ON_FILE_RE.test(message));
 }
 
 export async function command(
@@ -2292,7 +2304,7 @@ export async function command(
   }
 
   // Hard guard: never let the model invent the contents of an attachment that wasn't sent.
-  if (mentionsMissingAttachment(message, Boolean(opts.image || opts.attachment))) {
+  if (mentionsMissingAttachment(message, Boolean(opts.image || opts.attachment || opts.heldFileName), Boolean(opts.conversationId))) {
     const answer =
       "I don't see an attachment on that message — nothing came through.\n\n" +
       "Tap the **+** button to attach the photo or file, then send it again. I'll read it properly and take it from there.\n\n" +
@@ -2304,13 +2316,13 @@ export async function command(
 
   const persona = await getPersonalPersona(userId);
   const systemPrompt = buildSystemPrompt(persona);
-  const appsSummary = await connectedAppsSummary(userId);
+  const [appsSummary, about] = await Promise.all([connectedAppsSummary(userId), aboutUser(userId)]);
 
   // Prepare attachments through the same parser used by Professional Mode. Spreadsheets,
   // office documents and text are extracted locally; supported media/PDFs are inlined.
   // Unknown binary formats fail closed instead of being reduced to a filename and guessed.
   const nowContext = buildNowContext(opts.clientNow, opts.tz);
-  const parts: GeminiPart[] = [{ text: nowContext }, { text: appsSummary }];
+  const parts: GeminiPart[] = [{ text: nowContext }, { text: appsSummary }, ...(about ? [{ text: about }] : [])];
   // Any attachment (file or image): make it the subject of the turn so the model can't ignore it.
   if (opts.attachment || opts.image) parts.push({ text: ATTACHMENT_DIRECTIVE });
   let sheetAttached = false;
@@ -2320,7 +2332,7 @@ export async function command(
       data: opts.attachment.base64,
       mimeType: opts.attachment.mimeType,
       name: opts.attachment.name,
-    });
+    }, message);
     if (!prepared.ok) {
       await persistMessage(userId, "user", message, convId);
       await persistMessage(userId, "assistant", prepared.message, convId);
@@ -2329,6 +2341,9 @@ export async function command(
     parts.push(...prepared.value.parts);
     attachedSheet = prepared.value.spreadsheet;
     sheetAttached = Boolean(attachedSheet);
+  }
+  if (opts.heldFileName && !opts.attachment) {
+    parts.push({ text: `The user attached "${opts.heldFileName}" earlier in this conversation. It can still be emailed with send_gmail (attachFile), uploaded with upload_to_drive or committed with attachmentName. Its content is not shown now: for anything this conversation does not already say about it, ask the user to attach it again.` });
   }
   parts.push({ text: message });
   // Legacy clients may send an image without the generic attachment fields. Current
@@ -2344,7 +2359,8 @@ export async function command(
 
   // Composio tools for the toolkits this user actually connected (budgeted + cached).
   // Empty when Composio is off or nothing is connected, so the native surface is unchanged.
-  const composioTools = await getComposioToolsForUser(userId);
+  const earlierRequests = history.filter((turn) => turn.role === "user").map((turn) => turn.content);
+  const composioTools = await getComposioToolsForUser(userId, "personal", [...earlierRequests.slice(-2), message].join("\n"));
 
   // When a spreadsheet is attached, strip the Google-Drive sheet tools so the agent acts on the
   // attached rows (via send_bulk_email) instead of hunting for a Drive sheet that doesn't exist.
@@ -2354,20 +2370,26 @@ export async function command(
     ? baseTools.filter(
         (tool) =>
           ![...DRIVE_SHEET_TOOL_NAMES, "send_bulk_email"].includes(tool.name) &&
-          (!attachmentSuppliesRecipients || !["send_gmail", "send_outlook_mail"].includes(tool.name)) &&
+          (!attachmentSuppliesRecipients || tool.name !== "send_gmail") &&
           (attachmentSuppliesRecipients || tool.name !== ATTACHED_SPREADSHEET_EMAIL_TOOL_NAME),
       )
     : baseTools.filter((t) => t.name !== ATTACHED_SPREADSHEET_EMAIL_TOOL_NAME);
+  const userMessages = [...earlierRequests, message];
+  const heldName = opts.attachment?.name ?? opts.heldFileName;
 
   try {
     const outcome = await runAgentTurn({
       system: systemPrompt,
-      tools: turnTools,
+      tools: heldName ? turnTools.map(withAttachDecision) : turnTools,
       userParts: parts,
+      combineWrites: true,
+      // Web research can take most of a minute.
+      timeoutMs: 80_000,
       history,
       isReadOnly: isReadOnlyAction,
       execReadOnly: (name, args) =>
-        executeAction(userId, name, args, { lat: opts.lat, lon: opts.lon, attachment: opts.attachment, tz: opts.tz }),
+        executeAction(userId, name, args, { lat: opts.lat, lon: opts.lon, attachment: opts.attachment, tz: opts.tz, userMessages }),
+      validateAction: (name, args) => sharedActionHint(userId, name, args, message, earlierRequests, opts.attachment ?? opts.heldFileName),
       looksLikeAction: looksLikeActionRequest(message),
     });
 
@@ -2392,28 +2414,37 @@ export async function command(
         outcome.args = materialized.args;
       }
       // Write action — return it for user confirmation before executing.
-      const summary = summarizeAction(outcome.name, outcome.args);
-      await persistMessage(userId, "assistant", summary, convId);
+      const steps: ActionStep[] = outcome.name === RUN_STEPS ? readSteps(outcome.args) ?? [] : [];
+      if (steps.length) outcome.args = { steps: steps.map((step) => ({ ...step, summary: summarizeStep(step) })) };
+      const summary = summarizeAction(outcome.name, outcome.args)
+        + recipientCaution(steps.length ? steps : [outcome], [...userMessages, await getPrimaryGoogleEmail(userId)], outcome.reads);
+      // What the assistant said next to the action, such as which part of the request is left out.
+      const note = outcome.text ? withTrustedLinks(outcome.text, message).slice(0, 600) : undefined;
+      await persistMessage(userId, "assistant", [note, summary].filter(Boolean).join("\n\n"), convId);
       return {
-        answer: null,
+        answer: note ?? null,
         action: { id: randomUUID(), name: outcome.name, args: outcome.args, summary, needsConfirm: true },
         isLive: true,
         conversationId: convId,
       };
     }
 
-    await persistMessage(userId, "assistant", outcome.text, convId);
+    const known = [message, ...history.map((turn) => turn.content), ...outcome.reads.map((read) => `${read.message}\n${JSON.stringify([read.data, read.display])}`)].join("\n");
+    const answer = withTrustedLinks(outcome.text, known);
+    await persistMessage(userId, "assistant", withoutCitations(answer), convId);
     const links = outcome.via ? deriveOpenLinks(outcome.via.name, outcome.via.args, outcome.via.data) : [];
+    const cards = cardsFor(outcome.reads, answer);
     return {
-      answer: outcome.text,
+      answer,
       action: null,
       isLive: true,
+      cards: cards.length ? cards : undefined,
       links: links.length ? links : undefined,
       conversationId: convId,
     };
   } catch (err) {
     logger.error("[personal-assistant] command failed", { err: String(err) });
-    const answer = AI_UNAVAILABLE_ANSWER;
+    const answer = unavailableAnswer(err);
     await persistMessage(userId, "assistant", answer, convId);
     return { answer, action: null, isLive: false, conversationId: convId };
   }
@@ -2458,7 +2489,7 @@ export async function chat(
     return { answer, isFallback: false };
   } catch (err) {
     logger.error("[personal-assistant] chat failed", { err: String(err) });
-    const answer = AI_UNAVAILABLE_ANSWER;
+    const answer = unavailableAnswer(err);
     await persistMessage(userId, "assistant", answer);
     return { answer, isFallback: true };
   }

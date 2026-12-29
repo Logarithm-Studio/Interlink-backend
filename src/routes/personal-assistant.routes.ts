@@ -116,10 +116,12 @@ const CommandBody = z.object({
   // Optional attached image for multimodal reasoning (base64, no data: prefix).
   imageBase64: z.string().min(1).optional(),
   imageMimeType: z.string().optional(),
-  // Optional non-image file attachment (base64) — held for upload_to_drive.
+  // Optional file attachment (base64).
   fileBase64: z.string().min(1).optional(),
   fileMimeType: z.string().optional(),
   fileName: z.string().optional(),
+  // A file from an earlier message that the app still holds, so a follow-up can upload it.
+  heldFileName: z.string().trim().min(1).max(255).optional(),
   // Optional caller coordinates for location-aware tools (weather).
   lat: z.number().optional(),
   lon: z.number().optional(),
@@ -135,7 +137,7 @@ router.post("/command", async (req: Request, res: Response, next: NextFunction) 
     const user = (req as AuthenticatedRequest).user;
     const parsed = CommandBody.safeParse(req.body ?? {});
     if (!parsed.success) throw new BadRequestError(parsed.error.issues.map(issue => issue.message).join(" "));
-    const { message, imageBase64, imageMimeType, fileBase64, fileMimeType, fileName, lat, lon, clientNow, tz, conversationId } =
+    const { message, imageBase64, imageMimeType, fileBase64, fileMimeType, fileName, heldFileName, lat, lon, clientNow, tz, conversationId } =
       parsed.data;
     const image = imageBase64
       ? { data: imageBase64, mimeType: imageMimeType ?? "image/jpeg" }
@@ -143,7 +145,7 @@ router.post("/command", async (req: Request, res: Response, next: NextFunction) 
     const attachment = fileBase64
       ? { base64: fileBase64, mimeType: fileMimeType ?? "application/octet-stream", name: fileName ?? "Upload" }
       : undefined;
-    res.json(await command(user.id, message, { image, attachment, lat, lon, clientNow, tz, conversationId }));
+    res.json(await command(user.id, message, { image, attachment, heldFileName, lat, lon, clientNow, tz, conversationId }));
   } catch (err) {
     next(err);
   }
@@ -158,7 +160,7 @@ const ExecuteBody = z.object({
   lon: z.number().optional(),
   tz: z.string().optional(),
   conversationId: z.string().optional(),
-  // File bytes for upload_to_drive (the attachment the command was about).
+  // The attached file, for actions that upload or commit it.
   fileBase64: z.string().min(1).optional(),
   fileMimeType: z.string().optional(),
   fileName: z.string().optional(),
@@ -175,7 +177,8 @@ router.post("/execute", async (req: Request, res: Response, next: NextFunction) 
       ? { base64: fileBase64, mimeType: fileMimeType ?? "application/octet-stream", name: fileName ?? "Upload" }
       : undefined;
     const result = await executeAction(user.id, name, args, { lat, lon, tz, attachment });
-    const links = deriveOpenLinks(name, args, result.data);
+    const derived = deriveOpenLinks(name, args, result.data);
+    const links = derived.length ? derived : result.links ?? [];
 
     // Record the outcome in the conversation so reopening the chat shows it.
     try {

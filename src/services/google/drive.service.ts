@@ -306,12 +306,3 @@ export async function createDriveDoc(userId: string, name: string, content?: str
     modifiedTime: f.modifiedTime ?? new Date().toISOString(),
   };
 }
-
-/** Make a file link-shareable (anyone with the link can view) and return its link. */
-export async function shareDriveFile(userId: string, fileId: string): Promise<string> {
-  const drive = await getDriveClient(userId);
-  await drive.permissions.create({ fileId, requestBody: { role: "reader", type: "anyone" } });
-  const res = await drive.files.get({ fileId, fields: "webViewLink" });
-  return res.data.webViewLink ?? "";
-}
-

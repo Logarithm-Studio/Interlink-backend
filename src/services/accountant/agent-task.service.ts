@@ -2,6 +2,7 @@ import { query, withTransaction } from "../../config/db";
 import { AppError } from "../../utils/errors";
 import type { PendingAction, CommandResult } from "./assistant.service";
 import type { GeminiToolFunction } from "../ai/geminiClient";
+import { withoutCitations } from "../web/private-details";
 
 export const PROFESSIONAL_TASK_READ_TOOLS: GeminiToolFunction[] = [{
   name: "read_professional_tasks",
@@ -101,7 +102,7 @@ export async function saveTaskPlan(userId: string, taskId: string, plan: Command
       await client.query(`INSERT INTO autolink_action_proposals(id,task_id,user_id,name,args,summary,execution_context) VALUES($1,$2,$3,$4,$5::jsonb,$6,$7::jsonb)`,
         [plan.action.id, taskId, userId, plan.action.name, JSON.stringify(plan.action.args), plan.action.summary, JSON.stringify(context)]);
     }
-    await client.query(`UPDATE autolink_tasks SET status=$3,answer=$4,execution_context=$5::jsonb,updated_at=now() WHERE id=$1 AND user_id=$2`, [taskId, userId, plan.action ? "review" : plan.needsInput ? "paused" : "answered", plan.answer, JSON.stringify(context)]);
+    await client.query(`UPDATE autolink_tasks SET status=$3,answer=$4,execution_context=$5::jsonb,updated_at=now() WHERE id=$1 AND user_id=$2`, [taskId, userId, plan.action ? "review" : plan.needsInput ? "paused" : "answered", plan.answer && withoutCitations(plan.answer), JSON.stringify(context)]);
   });
   return (await getAgentTask(userId, taskId))!;
 }
@@ -119,7 +120,7 @@ export async function executeTaskProposal(userId: string, taskId: string, action
     const profile = await query<{ persona: string }>("SELECT persona FROM profession_profiles WHERE user_id=$1 AND mode='professional'", [userId]);
     if (profile.rows[0]?.persona !== context.persona) throw new AppError("This review belongs to another Professional role. Switch back to that role before continuing; nothing was executed.", 409);
   }
-  if (context.attachmentDigest && context.attachmentDigest !== attachmentDigest) throw new AppError("Attach the same original file before running this upload. The reviewed file cannot be replaced by a different attachment.", 409);
+  if (context.attachmentDigest && context.attachmentDigest !== attachmentDigest) throw new AppError("Attach the same original file before running this action. The reviewed file cannot be replaced by a different attachment.", 409);
   const claimed = await withTransaction(async client => {
     await client.query(`SELECT c.id FROM accountant_conversations c JOIN autolink_tasks t ON t.conversation_id=c.id
       WHERE t.id=$1 AND t.user_id=$2 AND c.user_id=$2 FOR UPDATE OF c`, [taskId, userId]);
