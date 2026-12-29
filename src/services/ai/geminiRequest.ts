@@ -8,16 +8,32 @@
  *   400 naming tools        drop exactly those tools
  *   400 for another reason  drop the thinking budget, then the connected-app tools
  *   404 / 429 / 5xx / network failure   use the fallback model once
+ *   no credit left         stop at once and say so (AiCreditError)
  *
  * The caller's abort signal bounds the total time, so recovery never extends a turn.
  */
 
 import { logger } from "../../observability/logger";
+import { AppError } from "../../utils/errors";
+import { fallbackModelFor } from "./models";
 
-/** A rolling alias, so it keeps working when a pinned model is retired. */
-const DEFAULT_FALLBACK_MODEL = "gemini-flash-latest";
 const MAX_ATTEMPTS = 6;
 const TRANSIENT_DELAY_MS = 300;
+
+/** The Gemini account has no credit left. Every model is refused, and only adding credit helps. */
+export class AiCreditError extends AppError {
+  static readonly MESSAGE =
+    "Autolink can't answer right now because Interlink's AI credit has run out. It will work again as soon as the person who manages Interlink adds credit.";
+
+  constructor() {
+    super(AiCreditError.MESSAGE, 503);
+    Object.setPrototypeOf(this, AiCreditError.prototype);
+  }
+}
+
+export function isOutOfCredit(status: number, errorBody: string): boolean {
+  return status === 402 || (status === 429 && /credits? (?:are|is) depleted/i.test(errorBody));
+}
 
 interface FunctionDeclaration {
   name: string;
@@ -74,7 +90,7 @@ function narrowRequest(
 
 /** Send one request, recovering where possible. Throws when no usable response is available. */
 export async function requestGemini(request: GeminiRequest): Promise<Response> {
-  const fallbackModel = process.env.GEMINI_FALLBACK_MODEL?.trim() || DEFAULT_FALLBACK_MODEL;
+  const fallbackModel = fallbackModelFor(request.model);
   let { model, body } = request;
   let usedFallback = false;
 
@@ -98,6 +114,11 @@ export async function requestGemini(request: GeminiRequest): Promise<Response> {
     } catch (error) {
       if (request.signal.aborted) throw error;
       networkError = error;
+    }
+
+    if (isOutOfCredit(status, errorBody)) {
+      logger.error("[gemini] ACTION NEEDED: the Gemini account has no credit left; every AI feature is down until credit is added", { model, status });
+      throw new AiCreditError();
     }
 
     if (attempt < MAX_ATTEMPTS) {

@@ -11,6 +11,7 @@
  */
 
 import { requestGemini } from "./geminiRequest";
+import { modelFor, outputSettings, type ModelTier } from "./models";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -50,25 +51,33 @@ export interface GeminiResult {
   groundingSources?: { uri: string; title: string }[];
   webSearchQueries?: string[];
   searchSuggestionHtml?: string;
+  /** Every source in Google's order, so `groundingSupports` can point at them. */
+  groundingChunks?: GroundingChunk[];
+  groundingSupports?: GroundingSupport[];
+}
+
+export interface GroundingChunk {
+  kind: "web" | "maps" | "other";
+  uri: string;
+  title: string;
+  /** Google Maps only: labelled place details. */
+  text?: string;
+}
+
+/** A passage of the answer, ending at UTF-8 byte `end`, and the chunks behind it. */
+export interface GroundingSupport {
+  end: number;
+  chunks: number[];
 }
 
 // ─── Config ─────────────────────────────────────────────────────────────────
 
-/**
- * Two-tier model selection. Multi-step/agentic turns use the stronger REASONING
- * model (the "brain"); trivial single reads use the cheaper/faster FAST model.
- * Both are env-overridable.
- */
-function geminiConfig(tier: "reasoning" | "fast" = "fast"): { apiKey?: string; model: string; demo: boolean } {
+function geminiConfig(tier: ModelTier = "fast"): { apiKey?: string; model: string; demo: boolean } {
   const providerName = (process.env.PROFESSIONAL_AI_PROVIDER ?? "gemini")
     .toLowerCase()
     .trim();
   const apiKey = process.env.GEMINI_API_KEY;
-  const model =
-    tier === "reasoning"
-      ? process.env.GEMINI_REASONING_MODEL?.trim() || "gemini-2.5-pro"
-      : process.env.GEMINI_MODEL?.trim() || "gemini-2.5-flash";
-  return { apiKey, model, demo: providerName === "demo" || !apiKey };
+  return { apiKey, model: modelFor(tier), demo: providerName === "demo" || !apiKey };
 }
 
 /** True when a live Gemini call is possible (not demo, key present). */
@@ -101,23 +110,27 @@ export async function geminiGenerateContent(args: {
   /** Sampling temperature. Ignored for JSON output (always 0). Defaults to 0.4. */
   temperature?: number;
   /**
-   * Max thinking tokens for 2.5 "thinking" models. Thinking tokens are drawn from
+   * How much the model may think, in tokens (mapped to a level for Gemini 3). Thinking tokens are drawn from
    * the SAME budget as `maxOutputTokens`, so leaving it dynamic can let the model
    * think itself out of room and return an empty candidate (no text, no tool call).
    * Capping it on agentic turns keeps enough budget for the actual function call.
    */
   thinkingBudget?: number;
-  /** "reasoning" → the stronger brain model (agentic/multi-step); "fast" → cheap reads. */
-  tier?: "reasoning" | "fast";
+  /** Which model answers; see models.ts. */
+  tier?: ModelTier;
   tools?: GeminiToolFunction[];
   /** Ground a user-requested research answer in live Google Search results. */
   googleSearch?: boolean;
+  /** With `googleSearch`: also read whole pages. */
+  urlContext?: boolean;
+  /** Ground the answer in Google Maps places, near `latLng` when known. */
+  googleMaps?: { latLng?: { latitude: number; longitude: number } };
   /**
    * Function-calling mode when `tools` are present. "AUTO" (default) lets the model
    * choose between prose and a tool; "ANY" forces it to return a function call —
    * used as a second-pass retry when an obvious action produced prose the first time.
    */
-  toolMode?: "AUTO" | "ANY";
+  toolMode?: "AUTO" | "ANY" | "NONE";
   timeoutMs?: number;
 }): Promise<GeminiResult> {
   const { apiKey, model, demo } = geminiConfig(args.tier);
@@ -131,23 +144,13 @@ export async function geminiGenerateContent(args: {
     // JSON generators stay deterministic; conversational/agentic turns get a little
     // warmth so responses don't read robotic/childish.
     temperature: useJson ? 0 : args.temperature ?? 0.4,
-    // Agentic (tool) turns get plenty of room: on 2.5 models the hidden "thinking"
-    // tokens are drawn from this same budget, so a small cap here truncates the real
-    // answer/tool-call and the model appears to "fail" for no reason. These are sized
-    // so the model can reason DEEPLY and still have ample room to write a full answer
-    // (thin budgets were a major cause of short, shallow, "toddler" replies).
-    maxOutputTokens: args.maxOutputTokens ?? (args.tools ? 16384 : 4096),
+    // Agentic (tool) turns get plenty of room: a thin limit truncates the tool call or
+    // answer, and the model appears to "fail" for no reason.
+    ...outputSettings(model, args.maxOutputTokens ?? (args.tools ? 16384 : 4096), args.thinkingBudget ?? (args.tools ? 4096 : undefined)),
   };
   if (useJson) {
     generationConfig.responseMimeType = "application/json";
     if (args.responseSchema) generationConfig.responseSchema = args.responseSchema;
-  }
-  // Cap thinking on tool turns so the model can't spend the WHOLE budget reasoning and
-  // leave nothing for the function call — but leave it generous enough to actually think.
-  // With 16384 total, a 4096 thinking cap still leaves ~12k for the answer/tool call.
-  const thinkingBudget = args.thinkingBudget ?? (args.tools ? 4096 : undefined);
-  if (thinkingBudget != null) {
-    generationConfig.thinkingConfig = { thinkingBudget };
   }
 
   const contents = args.contents
@@ -173,8 +176,11 @@ export async function geminiGenerateContent(args: {
     body.tool_config = {
       function_calling_config: { mode: args.toolMode ?? "AUTO" },
     };
+  } else if (args.googleMaps) {
+    body.tools = [{ google_maps: {} }];
+    if (args.googleMaps.latLng) body.toolConfig = { retrievalConfig: { latLng: args.googleMaps.latLng } };
   } else if (args.googleSearch) {
-    body.tools = [{ google_search: {} }];
+    body.tools = [{ google_search: {} }, ...(args.urlContext ? [{ url_context: {} }] : [])];
   }
 
   const controller = new AbortController();
@@ -207,7 +213,8 @@ export async function geminiGenerateContent(args: {
       groundingMetadata?: {
         webSearchQueries?: string[];
         searchEntryPoint?: { renderedContent?: string };
-        groundingChunks?: { web?: { uri?: string; title?: string } }[];
+        groundingChunks?: { web?: { uri?: string; title?: string }; maps?: { uri?: string; title?: string; text?: string } }[];
+        groundingSupports?: { segment?: { endIndex?: number }; groundingChunkIndices?: number[] }[];
       };
     }[];
     modelVersion?: string;
@@ -238,5 +245,12 @@ export async function geminiGenerateContent(args: {
     groundingSources,
     webSearchQueries: grounding?.webSearchQueries ?? [],
     searchSuggestionHtml: grounding?.searchEntryPoint?.renderedContent,
+    groundingChunks: (grounding?.groundingChunks ?? []).map((chunk): GroundingChunk => {
+      const source = chunk.web ?? chunk.maps;
+      const uri = source?.uri ?? "";
+      const kind = !/^https:\/\//.test(uri) ? "other" : chunk.web ? "web" : "maps";
+      return { kind, uri, title: source?.title?.trim() || (kind === "other" ? "" : new URL(uri).hostname), text: chunk.maps?.text };
+    }),
+    groundingSupports: (grounding?.groundingSupports ?? []).map((support) => ({ end: support.segment?.endIndex ?? 0, chunks: support.groundingChunkIndices ?? [] })),
   };
 }

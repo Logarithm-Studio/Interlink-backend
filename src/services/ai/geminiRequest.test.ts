@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { requestGemini } from "./geminiRequest";
+import { AiCreditError, requestGemini } from "./geminiRequest";
 
 interface Sent {
   model: string;
@@ -100,6 +100,17 @@ test("a dropped connection is retried, but an expired deadline is not", async ()
   }, { signal: controller.signal });
   assert.match(String(expired.error), /aborted/);
   assert.equal(expired.sent.length, 1);
+});
+
+test("an account without credit is reported as such, without trying another model", async () => {
+  for (const status of [402, 429]) {
+    const { sent, error } = await send(() => fail(status, "Your prepayment credits are depleted."), { tools: ["read_mail"] });
+    assert.ok(error instanceof AiCreditError);
+    assert.match(error.message, /credit has run out/);
+    assert.equal(sent.length, 1);
+  }
+  const busy = await send(({ model }) => (model === "main-model" ? fail(429, "Resource has been exhausted") : ok()));
+  assert.equal(busy.error, undefined, "an ordinary rate limit still uses the fallback model");
 });
 
 test("problems a retry cannot fix fail at once, and recovery is bounded", async () => {

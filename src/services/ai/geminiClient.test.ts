@@ -9,7 +9,7 @@ test("professional copy reserves output for complete structured draft content", 
   const originalProvider = process.env.PROFESSIONAL_AI_PROVIDER;
   process.env.GEMINI_API_KEY = "test-key";
   process.env.PROFESSIONAL_AI_PROVIDER = "gemini";
-  let request: { generationConfig: { maxOutputTokens: number; thinkingConfig: { thinkingBudget: number }; responseSchema: { required: string[] } } } | undefined;
+  let request: { generationConfig: { maxOutputTokens: number; thinkingConfig: { thinkingLevel: string }; responseSchema: { required: string[] } } } | undefined;
   globalThis.fetch = (async (_url, init) => {
     request = JSON.parse(String(init?.body));
     return new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text: JSON.stringify({ subject: "Planning your next campaign", body: "A specific message grounded in the brief." }) }] } }] }), { status: 200 });
@@ -19,7 +19,7 @@ test("professional copy reserves output for complete structured draft content", 
     assert.equal(result.isFallback, false);
     assert.equal(result.subject, "Planning your next campaign");
     assert.ok(request);
-    assert.ok(request.generationConfig.maxOutputTokens - request.generationConfig.thinkingConfig.thinkingBudget >= 1500);
+    assert.ok(["minimal", "low"].includes(request.generationConfig.thinkingConfig.thinkingLevel) && request.generationConfig.maxOutputTokens >= 2048);
     assert.deepEqual(request.generationConfig.responseSchema.required, ["subject", "body"]);
   } finally {
     globalThis.fetch = originalFetch;

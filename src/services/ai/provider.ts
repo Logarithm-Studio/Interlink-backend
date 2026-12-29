@@ -29,6 +29,7 @@
 
 import OpenAI from "openai";
 import { requestGemini } from "./geminiRequest";
+import { modelFor, outputSettings } from "./models";
 
 export type AIMode = "personal" | "professional";
 
@@ -180,7 +181,7 @@ class GeminiProvider implements AIProvider {
           generationConfig: {
             responseMimeType: "application/json",
             temperature: 0,
-            maxOutputTokens: opts?.maxOutputTokens ?? 1024,
+            ...outputSettings(this.model, opts?.maxOutputTokens ?? 1024),
             ...(opts?.responseSchema
               ? { responseSchema: opts.responseSchema }
               : {}),
@@ -221,7 +222,7 @@ function resolveProvider(mode: AIMode): AIProvider {
 
     if (providerName === "gemini") {
       const apiKey = process.env.GEMINI_API_KEY;
-      const model = process.env.GEMINI_MODEL?.trim() || "gemini-2.5-flash";
+      const model = modelFor("fast");
       if (!apiKey) {
         throw new Error(
           "GEMINI_API_KEY environment variable is required for Professional Mode " +
@@ -258,7 +259,7 @@ function resolveProvider(mode: AIMode): AIProvider {
   // Set AI_PROVIDER=gemini in .env to enable; GEMINI_API_KEY must be set.
   if (providerName === "gemini") {
     const apiKey = process.env.GEMINI_API_KEY;
-    const model = process.env.GEMINI_MODEL?.trim() || "gemini-2.5-flash";
+    const model = modelFor("fast");
     if (!apiKey) {
       throw new Error(
         "GEMINI_API_KEY environment variable is required when AI_PROVIDER=gemini. " +
