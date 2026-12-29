@@ -21,7 +21,7 @@
  * and the connection/tool-schema reads hit their API; native tools stay free.
  */
 
-import { orderConnectedToolkits } from "./toolkit-order";
+import { mentionedToolkits as findMentionedToolkits, orderConnectedToolkits as orderToolkits, shareToolBudget } from "./toolkit-order";
 import type { Composio } from "@composio/core";
 import { query } from "../../config/db";
 import { AppError } from "../../utils/errors";
@@ -111,6 +111,8 @@ export interface ToolkitMeta {
   description: string;
   /** "professional" surfaces it to the work personas; "personal" to the life assistant. */
   audience: "professional" | "personal";
+  /** Shown before the connection page opens, for apps that need more than a sign-in. */
+  connectHint?: string;
 }
 
 /**
@@ -149,14 +151,24 @@ export const COMPOSIO_CATALOG: ToolkitMeta[] = [
   { slug: "googleads", name: "Google Ads", description: "Read campaign performance; requires server developer-token setup", audience: "professional" },
 
   // Personal — the PRD catalog rows still marked "not built".
-  { slug: "canvas", name: "Canvas", description: "Courses, assignments, grades, people & enrollments (LMS)", audience: "personal" },
+  { slug: "canvas", name: "Canvas", description: "Courses, assignments, grades, people & enrollments (LMS)", audience: "personal",
+    connectHint: "You will need two things from Canvas:\n\n1. Your school's Canvas address, such as https://myschool.instructure.com\n\n2. An access token. In Canvas, open Account, then Settings, then New Access Token, and copy it.\n\nSchools do not offer a one-tap Canvas sign-in to other apps." },
   { slug: "zoom", name: "Zoom", description: "Meetings, recordings, and transcripts", audience: "personal" },
   { slug: "calendly", name: "Calendly", description: "Scheduling links and booked events", audience: "personal" },
   { slug: "dropbox", name: "Dropbox", description: "Cloud files and sharing", audience: "personal" },
   { slug: "airtable", name: "Airtable", description: "Bases, tables, and records", audience: "personal" },
-  { slug: "telegram", name: "Telegram", description: "Send messages and manage chats", audience: "personal" },
-  { slug: "discord", name: "Discord", description: "Servers, channels, and messages", audience: "personal" },
+  { slug: "telegram", name: "Telegram", description: "Send messages and manage chats through your bot", audience: "personal",
+    connectHint: "Telegram connects a bot, not your personal account.\n\nIn Telegram, message @BotFather, send /newbot and copy the token it gives you. Paste it on the next page." },
+  // `discord` is Discord's sign-in: it cannot post anything. Only the bot connection can.
+  { slug: "discordbot", name: "Discord", description: "Read and post messages in your server", audience: "personal",
+    connectHint: "Choose the Discord server Interlink should work in. You need permission to manage that server.\n\nMessages are posted by the bot, not from your own Discord account." },
 ];
+
+/** Toolkits replaced by another one. A saved connection asks the user to reconnect. */
+const REPLACED_TOOLKITS: Record<string, string> = { discord: "discordbot" };
+
+/** Toolkits reached through our own service, so their raw actions are never offered to the assistant. */
+const SERVICE_ONLY_TOOLKITS = new Set(["discordbot"]);
 
 const CATALOG_BY_SLUG = new Map(COMPOSIO_CATALOG.map((t) => [t.slug, t]));
 
@@ -171,6 +183,10 @@ export function isKnownToolkit(slug: string): boolean {
 export function toolkitName(slug: string): string {
   return CATALOG_BY_SLUG.get(slug)?.name ?? slug;
 }
+
+const mentionedToolkits = (slugs: string[], message: string): string[] => findMentionedToolkits(slugs, message, toolkitName);
+const orderConnectedToolkits = (slugs: string[], preferred: string[], message: string): string[] =>
+  orderToolkits(slugs, preferred, message, toolkitName);
 
 // ─── Connection records ───────────────────────────────────────────────────────
 
@@ -194,12 +210,17 @@ export async function listConnections(userId: string): Promise<ComposioConnectio
         ORDER BY toolkit_slug`,
       [userId],
     );
-    return res.rows.map((r) => ({
-      toolkitSlug: r.toolkit_slug,
-      name: toolkitName(r.toolkit_slug),
-      connectedAccountId: r.connected_account_id,
-      status: r.status,
-    }));
+    const saved = new Set(res.rows.map((r) => r.toolkit_slug));
+    return res.rows.flatMap((r) => {
+      const replacement = REPLACED_TOOLKITS[r.toolkit_slug];
+      if (replacement && saved.has(replacement)) return [];
+      return [{
+        toolkitSlug: replacement ?? r.toolkit_slug,
+        name: toolkitName(replacement ?? r.toolkit_slug),
+        connectedAccountId: replacement ? null : r.connected_account_id,
+        status: replacement ? ("failed" as const) : r.status,
+      }];
+    });
   } catch (err) {
     logger.warn("[composio] listConnections failed", { err: String(err) });
     return [];
@@ -242,11 +263,15 @@ async function activeToolkitSlugs(userId: string): Promise<string[]> {
         WHERE user_id = $1 AND status = 'active' ORDER BY toolkit_slug`,
       [userId],
     );
-    return res.rows.map((r) => r.toolkit_slug);
+    return res.rows.map((r) => r.toolkit_slug).filter((slug) => !REPLACED_TOOLKITS[slug]);
   } catch (err) {
     logger.warn("[composio] activeToolkitSlugs failed", { err: String(err) });
     return [];
   }
+}
+
+export async function isToolkitConnected(userId: string, toolkitSlug: string): Promise<boolean> {
+  return (await activeToolkitSlugs(userId)).includes(toolkitSlug);
 }
 
 async function upsertConnection(
@@ -278,11 +303,16 @@ async function upsertConnection(
  * a fresh config per connect.
  */
 /**
+ * Toolkits with no managed sign-in. Composio's hosted page asks the user for the key instead, so
+ * the secret goes straight to Composio and never passes through this server or the app.
+ */
+const USER_KEY_TOOLKITS = new Set(["canvas", "telegram"]);
+
+/**
  * Toolkits that authenticate against OUR OWN registered OAuth app rather than a
- * Composio-managed one (bring-your-own-credentials). Canvas requires this: Composio
- * does not host a managed OAuth app for it, so we pass our client id/secret from the
- * environment. When the env vars are unset we fall back to managed auth (which then
- * surfaces the usual "not supported in-app yet" 422).
+ * Composio-managed one (bring-your-own-credentials). A Canvas developer key belongs to one
+ * school, so set it only for a single-school deployment; otherwise users paste an access token.
+ * A Discord application is what makes private messages possible.
  *
  * NOTE: the app's redirect/callback URL registered with Canvas must include
  * Composio's hosted callback — see doc/composio-setup.md.
@@ -305,19 +335,39 @@ const BYOC_CREDENTIALS: Record<
     const clientId = process.env.CANVAS_CLIENT_ID;
     const clientSecret = process.env.CANVAS_CLIENT_SECRET;
     return clientId && clientSecret
-      ? { authScheme: "OAUTH2", credentials: { client_id: clientId, client_secret: clientSecret } }
+      ? { authScheme: "OAUTH2", credentials: { client_id: clientId, client_secret: clientSecret, full: process.env.CANVAS_BASE_URL || "https://canvas.instructure.com" } }
+      : null;
+  },
+  discordbot: () => {
+    const clientId = process.env.DISCORD_CLIENT_ID;
+    const clientSecret = process.env.DISCORD_CLIENT_SECRET;
+    const botToken = process.env.DISCORD_BOT_TOKEN;
+    return clientId && clientSecret && botToken
+      ? { authScheme: "OAUTH2", credentials: { client_id: clientId, client_secret: clientSecret, bearer_token: botToken, generic_id: DISCORD_BOT_PERMISSIONS } }
       : null;
   },
 };
+
+/** View channels, send messages, send messages in threads, embed links and read message history. */
+const DISCORD_BOT_PERMISSIONS = "274877991936";
+
+export function hasCustomDiscordBot(): boolean {
+  return Boolean(BYOC_CREDENTIALS.discordbot());
+}
 
 async function getOrCreateAuthConfig(
   composio: Composio,
   toolkitSlug: string,
 ): Promise<string> {
+  // Most toolkits use Composio's managed OAuth app. Others need our own app or the user's key.
+  const byoc = BYOC_CREDENTIALS[toolkitSlug]?.() ?? null;
+  const customScheme = byoc?.authScheme ?? (USER_KEY_TOOLKITS.has(toolkitSlug) ? "API_KEY" : null);
   try {
-    const existing = await composio.authConfigs.list({ toolkit: toolkitSlug, limit: 1 });
+    const existing = await composio.authConfigs.list({ toolkit: toolkitSlug, limit: 20 });
     const found = existing.items?.find(
-      (c) => c.toolkit?.slug?.toLowerCase() === toolkitSlug,
+      (c) => c.toolkit?.slug?.toLowerCase() === toolkitSlug
+        // A leftover config of another kind would silently connect the wrong way.
+        && (!customScheme || (c.authScheme === customScheme && c.isComposioManaged !== true)),
     );
     // Composio redacts secrets such as Google Ads developer_token when listing auth configs,
     // so do not inspect its value here. Reuse the toolkit config to avoid creating one per connect.
@@ -330,21 +380,18 @@ async function getOrCreateAuthConfig(
   }
 
   try {
-    // Most toolkits use Composio's managed OAuth app; BYOC toolkits (Canvas)
-    // authenticate against our own registered app, so we pass our client credentials.
-    const byoc = BYOC_CREDENTIALS[toolkitSlug]?.() ?? null;
     if (toolkitSlug === "docusign" && !byoc) {
       throw new AppError("DocuSign needs server OAuth setup. Configure DOCUSIGN_CLIENT_ID and DOCUSIGN_CLIENT_SECRET, then connect your account.", 422);
     }
     const adsCredentials = toolkitSlug === "googleads"
       ? { developer_token: process.env.GOOGLE_ADS_DEVELOPER_TOKEN! }
       : undefined;
-    const createOptions = byoc
+    const createOptions = customScheme
       ? {
           type: "use_custom_auth",
-          authScheme: byoc.authScheme,
+          authScheme: customScheme,
           name: `Interlink ${toolkitName(toolkitSlug)}`,
-          credentials: byoc.credentials,
+          credentials: byoc?.credentials ?? {},
         }
       : {
           type: "use_composio_managed_auth",
@@ -367,7 +414,7 @@ async function getOrCreateAuthConfig(
     const msg = String((err as Error)?.message ?? "");
     if (/auth config|managed auth|not found/i.test(msg)) {
       throw new AppError(
-        `${toolkitName(toolkitSlug)} connects with an API key rather than a sign-in, which isn't supported in-app yet.`,
+        `${toolkitName(toolkitSlug)} cannot be connected right now. Try again later or contact support.`,
         422,
       );
     }
@@ -434,11 +481,7 @@ export async function connectToolkit(
   const request = await composio.connectedAccounts.link(userId, authConfigId);
   const redirectUrl = request.redirectUrl;
   if (!redirectUrl) {
-    // API-key/bot-token toolkits (e.g. Telegram) have no OAuth consent screen — there is
-    // nothing to redirect to. Surface that plainly instead of a blank browser.
-    throw new Error(
-      `${toolkitName(toolkitSlug)} connects with an API key rather than a sign-in, which isn't supported in-app yet.`,
-    );
+    throw new AppError(`${toolkitName(toolkitSlug)} did not return a connection page. Please try again.`, 502);
   }
 
   await upsertConnection(userId, toolkitSlug, request.id ?? null, "pending");
@@ -487,6 +530,12 @@ export async function syncConnections(userId: string): Promise<ComposioConnectio
 }
 
 export async function disconnectToolkit(userId: string, toolkitSlug: string): Promise<void> {
+  const replaced = Object.keys(REPLACED_TOOLKITS).filter((slug) => REPLACED_TOOLKITS[slug] === toolkitSlug);
+  for (const slug of [toolkitSlug, ...replaced]) await disconnectOne(userId, slug);
+  invalidateToolCache(userId);
+}
+
+async function disconnectOne(userId: string, toolkitSlug: string): Promise<void> {
   const composio = await getClient();
   const res = await query<{ connected_account_id: string | null }>(
     `SELECT connected_account_id FROM composio_connections
@@ -512,7 +561,6 @@ export async function disconnectToolkit(userId: string, toolkitSlug: string): Pr
       WHERE user_id = $1 AND toolkit_slug = $2`,
     [userId, toolkitSlug],
   );
-  invalidateToolCache(userId);
 }
 
 // ─── Gemini schema conversion ─────────────────────────────────────────────────
@@ -619,8 +667,12 @@ const READ_VERBS = [
   "GET_", "LIST_", "FETCH_", "SEARCH_", "FIND_", "READ_", "RETRIEVE_", "COUNT_",
 ];
 
+/** Reads whose names look like writes to the rules below. */
+const KNOWN_READS = new Set(["DROPBOX_SEARCH_FILE_OR_FOLDER"]);
+
 export function isComposioReadOnlyTool(slug: string): boolean {
   if (!isComposioToolName(slug)) return false;
+  if (KNOWN_READS.has(slug)) return true;
   const action = slug.includes("_") ? slug.slice(slug.indexOf("_") + 1) : slug;
   if (/(?:^|_)(?:OR|AND)(?:_|$)/.test(action)) return false;
   // Composite names such as GET_OR_CREATE are writes despite their first verb.
@@ -646,18 +698,17 @@ const MAX_TOOLS_PER_TOOLKIT = 12;
 const CACHE_TTL_MS = 5 * 60_000;
 
 /**
- * For toolkits whose most-useful actions do NOT fall in the first `MAX_TOOLS_PER_TOOLKIT`
- * tools Composio returns, list the important slugs here — they are pulled to the FRONT before
- * the per-toolkit cap is applied.
+ * The actions to offer first. Composio returns actions alphabetically, so without this a connected
+ * app gets "add" and "archive" but not "send" or "list". Toolkits not listed here fall back to the
+ * actions Composio marks as important. `npm run ai:check` fails when a name here does not exist.
  */
-const TOOLKIT_PRIORITY_TOOLS: Record<string, string[]> = {
-  canvas: [
-    "CANVAS_LIST_YOUR_COURSES",
-    "CANVAS_LIST_ASSIGNMENTS",
-    "CANVAS_LIST_USERS_IN_COURSE",
-    "CANVAS_CREATE_AN_ASSIGNMENT",
-    "CANVAS_ENROLL_A_USER",
-  ],
+export const TOOLKIT_PRIORITY_TOOLS: Record<string, string[]> = {
+  zoom: ["ZOOM_CREATE_A_MEETING", "ZOOM_LIST_MEETINGS", "ZOOM_GET_A_MEETING", "ZOOM_UPDATE_A_MEETING", "ZOOM_GET_A_MEETING_SUMMARY", "ZOOM_GET_MEETING_TRANSCRIPT", "ZOOM_LIST_ALL_RECORDINGS", "ZOOM_GET_MEETING_RECORDINGS"],
+  calendly: ["CALENDLY_LIST_SCHEDULED_EVENTS", "CALENDLY_LIST_EVENT_TYPES", "CALENDLY_GET_CURRENT_USER", "CALENDLY_LIST_EVENT_INVITEES", "CALENDLY_LIST_EVENT_TYPE_AVAILABLE_TIMES", "CALENDLY_CREATE_SINGLE_USE_SCHEDULING_LINK", "CALENDLY_CANCEL_SCHEDULED_EVENT"],
+  dropbox: ["DROPBOX_SEARCH_FILE_OR_FOLDER", "DROPBOX_LIST_FILES_IN_FOLDER", "DROPBOX_READ_FILE", "DROPBOX_CREATE_SHARED_LINK", "DROPBOX_CREATE_FOLDER", "DROPBOX_MOVE_FILE_OR_FOLDER", "DROPBOX_LIST_SHARED_LINKS", "DROPBOX_SHARE_FOLDER"],
+  airtable: ["AIRTABLE_LIST_BASES", "AIRTABLE_GET_BASE_SCHEMA", "AIRTABLE_LIST_RECORDS", "AIRTABLE_GET_RECORD", "AIRTABLE_CREATE_RECORD", "AIRTABLE_UPDATE_RECORD", "AIRTABLE_DELETE_RECORD", "AIRTABLE_CREATE_TABLE"],
+  telegram: ["TELEGRAM_SEND_MESSAGE", "TELEGRAM_GET_UPDATES", "TELEGRAM_GET_CHAT", "TELEGRAM_GET_CHAT_HISTORY", "TELEGRAM_SEND_PHOTO", "TELEGRAM_SEND_DOCUMENT", "TELEGRAM_SEND_POLL", "TELEGRAM_GET_ME"],
+  canvas: ["CANVAS_LIST_COURSES", "CANVAS_LIST_ASSIGNMENTS_FOR_USER", "CANVAS_LIST_UPCOMING_ASSIGNMENTS_CALENDAR_EVENTS", "CANVAS_LIST_TODO_ITEMS", "CANVAS_LIST_USERS_IN_COURSE", "CANVAS_LIST_USER_ENROLLMENTS", "CANVAS_CREATE_ASSIGNMENT", "CANVAS_CREATE_ENROLLMENT", "CANVAS_GET_CURRENT_USER", "CANVAS_LIST_PLANNER_ITEMS"],
   google_analytics: ["GOOGLE_ANALYTICS_RUN_REPORT", "GOOGLE_ANALYTICS_RUN_REALTIME_REPORT", "GOOGLE_ANALYTICS_LIST_ACCOUNT_SUMMARIES", "GOOGLE_ANALYTICS_LIST_PROPERTIES_FILTERED"],
   google_search_console: ["GOOGLE_SEARCH_CONSOLE_SEARCH_ANALYTICS_QUERY", "GOOGLE_SEARCH_CONSOLE_LIST_SITES", "GOOGLE_SEARCH_CONSOLE_INSPECT_URL"],
   googleads: ["GOOGLEADS_SEARCH_STREAM_GAQL", "GOOGLEADS_GET_CAMPAIGN_BY_NAME", "GOOGLEADS_GET_CAMPAIGN_BY_ID", "GOOGLEADS_LIST_ACCESSIBLE_CUSTOMERS"],
@@ -669,7 +720,7 @@ const TOOLKIT_PRIORITY_TOOLS: Record<string, string[]> = {
   instagram: ["INSTAGRAM_GET_USER_INSIGHTS", "INSTAGRAM_GET_IG_USER_MEDIA", "INSTAGRAM_GET_IG_MEDIA_INSIGHTS", "INSTAGRAM_POST_IG_USER_MEDIA", "INSTAGRAM_POST_IG_USER_MEDIA_PUBLISH"],
   linkedin: ["LINKEDIN_GET_MY_INFO", "LINKEDIN_GET_ORG_PAGE_STATS", "LINKEDIN_GET_POST_CONTENT", "LINKEDIN_CREATE_LINKED_IN_POST"],
   youtube: ["YOUTUBE_GET_CHANNEL_STATISTICS", "YOUTUBE_LIST_CHANNEL_VIDEOS", "YOUTUBE_GET_VIDEO_DETAILS_BATCH", "YOUTUBE_UPLOAD_VIDEO"],
-  canva: ["CANVA_LIST_USER_DESIGNS", "CANVA_ACCESS_USER_SPECIFIC_BRAND_TEMPLATES_LIST", "CANVA_POST_DESIGNS", "CANVA_POST_EXPORTS", "CANVA_GET_DESIGNS_DESIGNID_EXPORTS"],
+  canva: ["CANVA_LIST_USER_DESIGNS", "CANVA_ACCESS_USER_SPECIFIC_BRAND_TEMPLATES_LIST", "CANVA_POST_DESIGNS", "CANVA_POST_EXPORTS", "CANVA_CREATE_CANVA_DESIGN_EXPORT_JOB", "CANVA_GET_DESIGN_EXPORT_JOB_RESULT"],
   mailchimp: ["MAILCHIMP_GET_LISTS_INFO", "MAILCHIMP_ADD_CAMPAIGN", "MAILCHIMP_SET_CAMPAIGN_CONTENT", "MAILCHIMP_SEND_CAMPAIGN", "MAILCHIMP_GET_CAMPAIGN_REPORT"],
   kit: ["KIT_LIST_BROADCASTS", "KIT_GET_BROADCAST_STATS", "KIT_CREATE_BROADCAST", "KIT_GET_GROWTH_STATS", "KIT_LIST_SUBSCRIBERS"],
 };
@@ -703,6 +754,41 @@ export function invalidateToolCache(userId: string): void {
   for (const key of toolCache.keys()) if (key.startsWith(`${userId}:`)) toolCache.delete(key);
 }
 
+/** One toolkit's most useful actions, best first. A failing toolkit contributes nothing. */
+export async function loadToolkitTools(composio: Composio, slug: string, limit: number): Promise<GeminiToolFunction[]> {
+  const priority = TOOLKIT_PRIORITY_TOOLS[slug] ?? [];
+  const load = async (request: Promise<Awaited<ReturnType<typeof composio.tools.getRawComposioTools>>>) => {
+    try {
+      return await request;
+    } catch (err) {
+      logger.warn("[composio] toolkit schema lookup failed; retaining available schemas", { toolkit: slug, err: String(err) });
+      return [];
+    }
+  };
+  const [first, important] = await Promise.all([
+    priority.length ? load(composio.tools.getRawComposioTools({ tools: priority })) : [],
+    load(composio.tools.getRawComposioTools({ toolkits: [slug], important: true, limit: MAX_TOOLS_PER_TOOLKIT })),
+  ]);
+  const bySlug = new Map([...important, ...first].filter((tool) => tool.slug).map((tool) => [tool.slug, tool]));
+  if (bySlug.size < limit) {
+    for (const tool of await load(composio.tools.getRawComposioTools({ toolkits: [slug], limit: MAX_TOOLS_PER_TOOLKIT }))) {
+      if (tool.slug && !bySlug.has(tool.slug)) bySlug.set(tool.slug, tool);
+    }
+  }
+  const label = toolkitName(slug);
+  return [...bySlug.values()]
+    .sort((a, b) => priorityRank(priority, a.slug) - priorityRank(priority, b.slug))
+    .filter((tool) => isValidGeminiToolName(tool.slug))
+    .slice(0, limit)
+    .map((tool) => ({
+      name: tool.slug,
+      // Name the app in the description: the model picks tools largely off this text.
+      description: `[${label}] ${tool.description ?? tool.name ?? tool.slug}`.slice(0, 1000),
+      parameters: toGeminiSchema(tool.inputParameters) ?? { type: "object", properties: {}, required: [] },
+      optional: true,
+    }));
+}
+
 /**
  * The Gemini function declarations for this user's connected Composio toolkits.
  * Returns [] when Composio is off or nothing is connected — so callers can always
@@ -713,9 +799,10 @@ export async function getComposioToolsForUser(userId: string, persona = "finance
   if (!composio) return [];
 
   const preferred = TOOLKIT_PRIORITY_BY_PERSONA[persona] ?? [];
-  const connectedSlugs = await activeToolkitSlugs(userId);
+  const connectedSlugs = (await activeToolkitSlugs(userId)).filter((slug) => !SERVICE_ONLY_TOOLKITS.has(slug));
+  const mentioned = mentionedToolkits(connectedSlugs, message);
   const slugs = orderConnectedToolkits(connectedSlugs, preferred, message);
-  const cacheKey = `${userId}:${persona}:${slugs.join(",")}`;
+  const cacheKey = `${userId}:${persona}:${mentioned.join("+")}:${slugs.join(",")}`;
   const cached = toolCache.get(cacheKey);
   if (cached && Date.now() - cached.at < CACHE_TTL_MS) return cached.tools;
 
@@ -724,50 +811,13 @@ export async function getComposioToolsForUser(userId: string, persona = "finance
     return [];
   }
 
-  const tools: GeminiToolFunction[] = [];
-  const perToolkitLimit = persona === "sales" ? 4 : MAX_TOOLS_PER_TOOLKIT;
+  const defaultLimit = persona === "sales" ? 4 : MAX_TOOLS_PER_TOOLKIT;
+  let tools: GeminiToolFunction[];
   try {
-    for (const slug of slugs) {
-      if (tools.length >= MAX_COMPOSIO_TOOLS) break;
-      // Per-toolkit rather than one bulk call, so the per-toolkit cap is enforceable and
-      // one broken toolkit can't wipe out every other toolkit's tools.
-      const priority = TOOLKIT_PRIORITY_TOOLS[slug];
-      // Request preferred slugs explicitly: CRM catalogs exceed one hundred tools,
-      // so fetching an arbitrary first page can omit every research operation.
-      const requests = [composio.tools.getRawComposioTools({ toolkits: [slug], limit: MAX_TOOLS_PER_TOOLKIT })];
-      if (priority?.length) requests.push(composio.tools.getRawComposioTools({ tools: priority }));
-      const results = await Promise.allSettled(requests);
-      const bySlug = new Map<string, Awaited<ReturnType<typeof composio.tools.getRawComposioTools>>[number]>();
-      for (const result of results) {
-        if (result.status === "fulfilled") {
-          for (const tool of result.value) if (tool.slug) bySlug.set(tool.slug, tool);
-        } else {
-          logger.warn("[composio] toolkit schema lookup failed; retaining available schemas", { toolkit: slug });
-        }
-      }
-      const list = [...bySlug.values()];
-      const ordered = priority
-        ? [...list].sort((a, b) => priorityRank(priority, a.slug) - priorityRank(priority, b.slug))
-        : list;
-
-      let perToolkit = 0;
-      for (const tool of ordered) {
-        if (tools.length >= MAX_COMPOSIO_TOOLS || perToolkit >= perToolkitLimit) break;
-        if (!tool.slug || !isValidGeminiToolName(tool.slug)) continue;
-
-        const parameters = toGeminiSchema(tool.inputParameters) ?? {
-          type: "object",
-          properties: {},
-          required: [],
-        };
-        // Name the app in the description — the model picks tools largely off this text.
-        const label = toolkitName(slug);
-        const description = `[${label}] ${tool.description ?? tool.name ?? tool.slug}`.slice(0, 1000);
-
-        tools.push({ name: tool.slug, description, parameters, optional: true });
-        perToolkit += 1;
-      }
-    }
+    const perToolkit = await Promise.all(
+      slugs.map((slug) => loadToolkitTools(composio, slug, mentioned.includes(slug) ? MAX_TOOLS_PER_TOOLKIT : defaultLimit)),
+    );
+    tools = shareToolBudget(perToolkit, MAX_COMPOSIO_TOOLS, mentioned.length);
   } catch (err) {
     // A Composio outage must not take down the assistant — the native tools still work.
     logger.warn("[composio] getComposioToolsForUser failed; continuing with native tools only", {
@@ -849,6 +899,11 @@ export async function executeComposioTool(
       return { ok: false, message: `${toolLabel(slug)} failed: ${reason}` };
     }
 
+    if (slug === ZOOM_CREATE_MEETING) {
+      const url = zoomJoinUrl(result.data);
+      // The raw result also holds a host-only start link, which must not reach the chat history.
+      return { ok: true, message: url ? `Your Zoom meeting is ready: ${url}` : "Your Zoom meeting is ready. Open Zoom to see it.", data: { join_url: url } };
+    }
     const summary = summarizeExecuteData(result.data);
     return {
       ok: true,
@@ -867,6 +922,15 @@ export async function executeComposioTool(
   }
 }
 
+const ZOOM_CREATE_MEETING = "ZOOM_CREATE_A_MEETING";
+
+export function zoomJoinUrl(data: unknown): string {
+  const outer = (data ?? {}) as Record<string, unknown>;
+  const inner = (outer.data && typeof outer.data === "object" ? outer.data : outer) as Record<string, unknown>;
+  const url = typeof inner.join_url === "string" ? inner.join_url : "";
+  return /^https:\/\/([\w-]+\.)*(zoom\.us|zoom\.com|zoomgov\.com)\//i.test(url) ? url : "";
+}
+
 /** "HUBSPOT_CREATE_CONTACT" → "HubSpot · create contact" (for user-facing messages). */
 function toolLabel(slug: string): string {
   const [head, ...rest] = slug.split("_");
@@ -877,6 +941,13 @@ function toolLabel(slug: string): string {
 
 /** Human-readable confirmation text for a pending Composio write action. */
 export function summarizeComposioAction(slug: string, args: Record<string, unknown>): string {
+  if (slug === ZOOM_CREATE_MEETING) {
+    const topic = args.topic ? ` "${String(args.topic).slice(0, 80)}"` : "";
+    if (!args.start_time) return `Start a Zoom meeting${topic} now`;
+    const zone = args.timezone ? ` (${String(args.timezone)})` : "";
+    const length = args.duration ? `, ${String(args.duration)} minutes` : "";
+    return `Schedule a Zoom meeting${topic} for ${String(args.start_time).replace("T", " ")}${zone}${length}`;
+  }
   const entries = Object.entries(args)
     .filter(([, v]) => v !== undefined && v !== null && v !== "")
     .slice(0, 4)

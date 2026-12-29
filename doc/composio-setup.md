@@ -5,7 +5,7 @@ Stripe, Zendesk, Intercom, QuickBooks, Linear, Asana, Greenhouse, DocuSign, Mail
 Calendly, Dropbox, Airtable, Telegram, Discord, **Canvas**).
 
 **The point:** every native integration in this repo (Google, Slack, Notion, Jira, GitHub, Trello,
-Todoist, Microsoft) required registering an OAuth app, holding a client secret, and
+Todoist) required registering an OAuth app, holding a client secret, and
 writing a bespoke service. Composio owns the OAuth apps, so a toolkit connects with
 `composio.toolkits.authorize(userId, slug)` and **we register nothing and store no tokens**.
 
@@ -77,21 +77,21 @@ write**, so it goes through the app's existing confirm-before-execute sheet. Thi
 deliberate — silently auto-running an unknown connector write (say `STRIPE_CREATE_REFUND`) is not
 an acceptable failure mode.
 
-## Bring-your-own-credentials toolkits (Canvas)
+## Toolkits without a managed sign-in
 
-Most toolkits use Composio's **managed** OAuth app — you register nothing. A few authenticate
-against **your own** registered app instead; for those, `getOrCreateAuthConfig()` in
-[composio.service.ts](../src/services/composio/composio.service.ts) creates a *custom-auth* config
-from client credentials in the environment (`BYOC_CREDENTIALS` map):
+Most toolkits use Composio's **managed** OAuth app, so you register nothing. `getOrCreateAuthConfig()` in
+[composio.service.ts](../src/services/composio/composio.service.ts) handles the exceptions:
 
-- **Canvas** — `CANVAS_CLIENT_ID` / `CANVAS_CLIENT_SECRET` from a Canvas **Developer Key** (Account →
-  Developer Keys → + Developer Key → API Key), with Composio's callback as the redirect URI.
+| Toolkit | How users connect | Optional own app |
+|---|---|---|
+| **Canvas** | Their school's Canvas address and an access token (Account, Settings, New Access Token), pasted on Composio's page. Canvas has no sign-in that works across schools. | `CANVAS_CLIENT_ID`, `CANVAS_CLIENT_SECRET`, `CANVAS_BASE_URL`: a developer key from **one** school. Set it only when all users belong to that school. |
+| **Telegram** | A bot token from @BotFather. | none |
+| **Discord** (`discordbot`) | Adding the bot to a server they manage. The bot posts in channels and can mention people. | `DISCORD_CLIENT_ID`, `DISCORD_CLIENT_SECRET`, `DISCORD_BOT_TOKEN`: needed for private messages, which the shared bot does not allow. |
+
+Register the callback address shown on Composio's auth config page as the redirect URI of your own app.
 
 > Note: music does **not** go through Composio. Spotify was removed; music runs on the native
 > YouTube Music integration (Google `youtube` scope). See the backend `CLAUDE.md`.
-
-When a BYOC toolkit's env vars are unset, connecting it degrades to the usual "not supported in-app
-yet" notice rather than erroring.
 
 ## Known hardening follow-ups
 
