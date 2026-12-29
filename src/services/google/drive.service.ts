@@ -7,6 +7,7 @@
 import { Readable } from "stream";
 import { google } from "googleapis";
 import { refreshGoogleTokenIfNeeded } from "../auth.service";
+import { AppError } from "../../utils/errors";
 
 async function getDriveClient(userId: string) {
   const accessToken = await refreshGoogleTokenIfNeeded(userId);
@@ -41,7 +42,7 @@ function mapFiles(
 export async function listDriveFiles(userId: string, query?: string): Promise<DriveFile[]> {
   const drive = await getDriveClient(userId);
   const q = query?.trim()
-    ? `name contains '${query.trim().replace(/'/g, "\\'")}' and trashed = false`
+    ? `name contains '${query.trim().replace(/\\/g, "\\\\").replace(/'/g, "\\'")}' and trashed = false`
     : "trashed = false";
   const res = await drive.files.list({
     q,
@@ -52,10 +53,24 @@ export async function listDriveFiles(userId: string, query?: string): Promise<Dr
   return mapFiles(res.data.files ?? []);
 }
 
-/** Find a single file by (partial) name — used to resolve an id from a spoken name. */
+/** The file with exactly this name, or else the newest one whose name contains it. */
 export async function findDriveFile(userId: string, name: string): Promise<DriveFile | null> {
   const files = await listDriveFiles(userId, name);
-  return files[0] ?? null;
+  const wanted = name.trim().toLowerCase();
+  return files.find((file) => file.name.toLowerCase() === wanted) ?? files[0] ?? null;
+}
+
+/** An id, or a name as `findDriveFile` understands it. */
+export async function driveFileFor(userId: string, reference: string): Promise<DriveFile | null> {
+  const wanted = reference.trim();
+  if (!wanted) return null;
+  // A name with spaces or a dot is never a Drive id, so it is not worth a failing request.
+  if (/^[\w-]{20,}$/.test(wanted)) {
+    const drive = await getDriveClient(userId);
+    const found = await drive.files.get({ fileId: wanted, fields: "id,name,mimeType,webViewLink,modifiedTime" }).then((res) => res.data).catch(() => null);
+    if (found) return mapFiles([found])[0] ?? null;
+  }
+  return findDriveFile(userId, wanted);
 }
 
 /** Upload raw file bytes (from a base64 payload) to the user's Drive. */
@@ -86,12 +101,103 @@ export async function deleteDriveFile(userId: string, fileId: string): Promise<v
   await drive.files.update({ fileId, requestBody: { trashed: true } });
 }
 
-/** Make a file link-shareable (anyone with the link can view) and return its link. */
-export async function shareDriveFile(userId: string, fileId: string): Promise<string> {
+export type DriveRole = "viewer" | "commenter" | "editor";
+const API_ROLE: Record<DriveRole, string> = { viewer: "reader", commenter: "commenter", editor: "writer" };
+
+export interface DriveAccessChange {
+  /** People to give access to. */
+  people?: string[];
+  role?: DriveRole;
+  /** "anyone_with_link" opens the file to every holder of the link; "restricted" closes that again. */
+  visibility?: "anyone_with_link" | "restricted";
+  removePeople?: string[];
+  /** Sends Google's sharing email to `people`. */
+  notify?: boolean;
+  message?: string;
+}
+
+export interface DriveAccess {
+  link: string;
+  anyoneWithLink: DriveRole | null;
+  people: { email: string; role: string }[];
+}
+
+export async function getDriveAccess(userId: string, fileId: string): Promise<DriveAccess> {
   const drive = await getDriveClient(userId);
-  await drive.permissions.create({ fileId, requestBody: { role: "reader", type: "anyone" } });
-  const res = await drive.files.get({ fileId, fields: "webViewLink" });
-  return res.data.webViewLink ?? "";
+  const [file, list] = await Promise.all([
+    drive.files.get({ fileId, fields: "webViewLink" }),
+    drive.permissions.list({ fileId, fields: "permissions(id,type,role,emailAddress)", pageSize: 100 }),
+  ]);
+  const roleName = (role?: string | null) => (Object.keys(API_ROLE) as DriveRole[]).find((name) => API_ROLE[name] === role);
+  const permissions = list.data.permissions ?? [];
+  const open = permissions.find((permission) => permission.type === "anyone");
+  return {
+    link: file.data.webViewLink ?? "",
+    anyoneWithLink: open ? roleName(open.role) ?? "viewer" : null,
+    people: permissions.filter((permission) => permission.emailAddress).map((permission) => ({ email: permission.emailAddress!, role: roleName(permission.role) ?? permission.role ?? "" })),
+  };
+}
+
+/** Applies exactly the requested access and returns what the file's access is afterwards. */
+export async function changeDriveAccess(userId: string, fileId: string, change: DriveAccessChange): Promise<DriveAccess> {
+  const drive = await getDriveClient(userId);
+  const role = API_ROLE[change.role ?? "viewer"];
+  if (change.visibility === "restricted" || change.removePeople?.length) {
+    const gone = new Set((change.removePeople ?? []).map((email) => email.toLowerCase()));
+    const current = await drive.permissions.list({ fileId, fields: "permissions(id,type,role,emailAddress)", pageSize: 100 });
+    for (const permission of current.data.permissions ?? []) {
+      const close = (change.visibility === "restricted" && permission.type === "anyone") || gone.has((permission.emailAddress ?? "").toLowerCase());
+      if (close && permission.id && permission.role !== "owner") await drive.permissions.delete({ fileId, permissionId: permission.id });
+    }
+  }
+  if (change.visibility === "anyone_with_link") await drive.permissions.create({ fileId, requestBody: { role, type: "anyone" } });
+  for (const emailAddress of change.people ?? []) {
+    await drive.permissions.create({
+      fileId,
+      sendNotificationEmail: change.notify !== false,
+      ...(change.notify !== false && change.message ? { emailMessage: change.message } : {}),
+      requestBody: { role, type: "user", emailAddress },
+    });
+  }
+  return getDriveAccess(userId, fileId);
+}
+
+/** Files whose name or content matches. */
+export async function searchDriveContent(userId: string, text: string): Promise<DriveFile[]> {
+  const drive = await getDriveClient(userId);
+  const value = text.replace(/\\/g, "\\\\").replace(/'/g, "\\'");
+  // Drive rejects an explicit order together with a content search; it already sorts by relevance.
+  const res = await drive.files.list({ q: `(fullText contains '${value}' or name contains '${value}') and trashed = false`, pageSize: 8, fields: "files(id,name,mimeType,webViewLink,modifiedTime)" });
+  return mapFiles(res.data.files ?? []);
+}
+
+const MAX_DOWNLOAD_BYTES = 18 * 1024 * 1024;
+const GOOGLE_EXPORTS: Record<string, Record<"file" | "text", [string, string]>> = {
+  document: { file: ["application/pdf", ".pdf"], text: ["text/plain", ""] },
+  spreadsheet: { file: ["application/vnd.openxmlformats-officedocument.spreadsheetml.sheet", ".xlsx"], text: ["text/csv", ""] },
+  presentation: { file: ["application/pdf", ".pdf"], text: ["text/plain", ""] },
+};
+
+/**
+ * Downloads a file by id or name. Google Docs, Sheets and Slides have no bytes of their own, so
+ * they are converted: to a normal file for sending, or to plain text for reading.
+ */
+export async function downloadDriveFile(userId: string, reference: string, purpose: "file" | "text"): Promise<DriveFile & { base64: string }> {
+  const drive = await getDriveClient(userId);
+  const file = await driveFileFor(userId, reference);
+  if (!file) throw new AppError(`There is no file named "${reference.trim()}" in your Google Drive.`, 404);
+  const native = file.mimeType.match(/^application\/vnd\.google-apps\.(\w+)$/)?.[1];
+  const target = native ? GOOGLE_EXPORTS[native]?.[purpose] : undefined;
+  if (native && !target) throw new AppError(`"${file.name}" is a Google ${native} and cannot be downloaded.`, 400);
+  const size = native ? 0 : Number((await drive.files.get({ fileId: file.id, fields: "size" })).data.size ?? 0);
+  if (size > MAX_DOWNLOAD_BYTES) throw new AppError(`"${file.name}" is larger than 18 MB. Share a link to it instead.`, 400);
+  const res = target
+    ? await drive.files.export({ fileId: file.id, mimeType: target[0] }, { responseType: "arraybuffer" })
+    : await drive.files.get({ fileId: file.id, alt: "media" }, { responseType: "arraybuffer" });
+  const bytes = Buffer.from(res.data as ArrayBuffer);
+  if (bytes.length > MAX_DOWNLOAD_BYTES) throw new AppError(`"${file.name}" is larger than 18 MB. Share a link to it instead.`, 400);
+  const name = target && target[1] && !file.name.toLowerCase().endsWith(target[1]) ? `${file.name}${target[1]}` : file.name;
+  return { ...file, name, mimeType: target?.[0] ?? file.mimeType, base64: bytes.toString("base64") };
 }
 
 function escapeHtml(s: string): string {
@@ -200,3 +306,12 @@ export async function createDriveDoc(userId: string, name: string, content?: str
     modifiedTime: f.modifiedTime ?? new Date().toISOString(),
   };
 }
+
+/** Make a file link-shareable (anyone with the link can view) and return its link. */
+export async function shareDriveFile(userId: string, fileId: string): Promise<string> {
+  const drive = await getDriveClient(userId);
+  await drive.permissions.create({ fileId, requestBody: { role: "reader", type: "anyone" } });
+  const res = await drive.files.get({ fileId, fields: "webViewLink" });
+  return res.data.webViewLink ?? "";
+}
+

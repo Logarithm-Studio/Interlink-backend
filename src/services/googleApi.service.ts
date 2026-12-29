@@ -1,4 +1,5 @@
 import { google, gmail_v1 } from "googleapis";
+import { Readable } from "stream";
 import {
   refreshGoogleTokenIfNeeded,
   refreshGoogleTokenForAccount,
@@ -236,9 +237,20 @@ export interface MailAttachment {
   base64: string;
 }
 
-function buildMimeMessage(params: {
+/** Header parameters for a file name, with the RFC 2231 form for anything beyond plain ASCII. */
+function fileNameParameters(filename: string): { name: string; filename: string } {
+  const clean = filename.replace(/["\\\r\n]/g, "").trim() || "attachment";
+  const ascii = clean.replace(/[^\x20-\x7e]/g, "_");
+  if (ascii === clean) return { name: `name="${clean}"`, filename: `filename="${clean}"` };
+  const encoded = encodeURIComponent(clean).replace(/['()*]/g, (character) => `%${character.charCodeAt(0).toString(16).toUpperCase()}`);
+  return { name: `name="${ascii}"`, filename: `filename="${ascii}"; filename*=UTF-8''${encoded}` };
+}
+
+export function buildMimeMessage(params: {
   from: string;
   to: string;
+  cc?: string;
+  bcc?: string;
   subject: string;
   body: string;
   inReplyToMessageId?: string;
@@ -249,6 +261,8 @@ function buildMimeMessage(params: {
   const headers = [
     `From: ${params.from}`,
     `To: ${params.to}`,
+    ...(params.cc ? [`Cc: ${params.cc}`] : []),
+    ...(params.bcc ? [`Bcc: ${params.bcc}`] : []),
     `Subject: ${encodedSubject}`,
     "MIME-Version: 1.0",
   ];
@@ -281,14 +295,15 @@ function buildMimeMessage(params: {
     params.body,
   ];
   for (const a of attachments) {
-    const safeName = a.filename.replace(/["\\\r\n]/g, "").trim() || "attachment";
+    const names = fileNameParameters(a.filename);
+    const mimeType = /^[\w.+-]+\/[\w.+-]+$/.test(a.mimeType) ? a.mimeType : "application/octet-stream";
     // RFC 2045 requires base64 wrapped at <=76 chars per line.
     const wrapped = a.base64.replace(/(.{76})/g, "$1\r\n").trimEnd();
     parts.push(
       `--${boundary}`,
-      `Content-Type: ${a.mimeType}; name="${safeName}"`,
+      `Content-Type: ${mimeType}; ${names.name}`,
       "Content-Transfer-Encoding: base64",
-      `Content-Disposition: attachment; filename="${safeName}"`,
+      `Content-Disposition: attachment; ${names.filename}`,
       "",
       wrapped,
     );
@@ -360,6 +375,13 @@ export async function listGmailMailboxMessages(params: {
   };
 }
 
+/** The bytes of one attachment, as standard base64. */
+export async function getGmailAttachment(userId: string, messageId: string, attachmentId: string): Promise<string> {
+  const gmail = google.gmail({ version: "v1", auth: await getGoogleOAuthClient(userId) });
+  const attachment = await gmail.users.messages.attachments.get({ userId: "me", messageId, id: attachmentId });
+  return (attachment.data.data ?? "").replace(/-/g, "+").replace(/_/g, "/");
+}
+
 export async function getGmailMessageDetail(params: {
   userId: string;
   googleAccountId?: string | null;
@@ -425,6 +447,8 @@ export async function sendAutomatedGmailMessage(params: {
   googleAccountId?: string | null;
   fromEmail: string;
   toEmail: string;
+  cc?: string;
+  bcc?: string;
   subject: string;
   body: string;
   threadId?: string;
@@ -452,18 +476,20 @@ export async function sendAutomatedGmailMessage(params: {
   const mime = buildMimeMessage({
     from: params.fromEmail,
     to: params.toEmail,
+    cc: params.cc,
+    bcc: params.bcc,
     subject: params.subject,
     body: params.body,
     inReplyToMessageId: params.inReplyToMessageId,
     attachments: params.attachments,
   });
 
+  // Gmail takes large messages only through its upload endpoint, which `media` selects.
+  const large = mime.length > 4 * 1024 * 1024;
   const response = await gmail.users.messages.send({
     userId: "me",
-    requestBody: {
-      raw: encodeRawMime(mime),
-      threadId: params.threadId,
-    },
+    requestBody: large ? { threadId: params.threadId } : { raw: encodeRawMime(mime), threadId: params.threadId },
+    ...(large ? { media: { mimeType: "message/rfc822", body: Readable.from(Buffer.from(mime)) } } : {}),
   });
 
   if (!response.data.id || !response.data.threadId) {
