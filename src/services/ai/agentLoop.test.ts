@@ -147,7 +147,23 @@ test("a repeated discovery stops without repeatedly calling the provider", async
     const outcome = await runAgentTurn({ system: "Discover", tools: [{ name: "list_people", description: "People", parameters: { type: "object", properties: {} } }], userParts: [{ text: "Find Sam" }], isReadOnly: () => true, execReadOnly: async () => { reads++; return { message: "No match for Sam" }; } });
     assert.equal(outcome.kind, "text");
     assert.equal(reads, 1);
-    assert.equal(requests.length, 2);
+    // Two rounds, then one closing request that cannot call tools.
+    assert.equal(requests.length, 3);
+    assert.equal(requests[2].tool_config.function_calling_config.mode, "NONE");
+  });
+});
+
+test("running out of lookups still answers from what was found", async () => {
+  const lookup = [{ functionCall: { name: "lookup", args: {} } }];
+  await mockModel([lookup, lookup, [{ text: "The car is a 2021 Kona. Its paid report has to be bought." }]], async requests => {
+    const outcome = await runAgentTurn({ system: "Answer", tools: [{ name: "lookup", description: "Read", parameters: { type: "object", properties: {} } }], userParts: [{ text: "Get my car's report" }], isReadOnly: () => true, execReadOnly: async () => ({ message: "2021 Kona" }) });
+    assert.equal(outcome.kind, "text");
+    if (outcome.kind === "text") assert.match(outcome.text, /2021 Kona/);
+    assert.equal(outcome.reads.length > 0, true);
+    const last = requests[2].contents.at(-1);
+    assert.equal(last.role, "user");
+    assert.ok(last.parts[0].functionResponse);
+    assert.match(last.parts.at(-1).text, /could not find/);
   });
 });
 
@@ -207,5 +223,38 @@ test("independent read calls start together and retain model response order", as
       assert.equal(started.size, 2, "One slow discovery must not hold the other read back");
     } finally { clearTimeout(timer);release();await work; }
     assert.deepEqual(requests[1].contents.at(-1).parts.map((part: any) => part.functionResponse.name), ["list_people", "list_projects"]);
+  });
+});
+
+const actionTools = ["send_gmail", "post_slack_message", "search_web"].map(name => ({ name, description: name, parameters: { type: "object", properties: {} } }));
+const combined = { system: "s", tools: actionTools, userParts: [{ text: "Do it" }], isReadOnly: (name: string) => name === "search_web", execReadOnly: async () => ({ message: "Found", finalAnswer: "**64 kWh** [1](https://ev.example)" }), combineWrites: true };
+const functionCall = (name: string, args: Record<string, unknown> = {}) => ({ functionCall: { name, args } });
+
+test("actions proposed together become one confirmation, and a part left out is always said", async () => {
+  await mockModel([[functionCall("send_gmail", { to: "a" }), functionCall("tell_user_left_out", { message: "Todoist is not connected." }), functionCall("post_slack_message")]], async () => {
+    const result = await runAgentTurn(combined);
+    assert.equal(result.kind, "action");
+    assert.deepEqual(result.kind === "action" && [result.name, result.args, result.text], ["run_steps", { steps: [{ name: "send_gmail", args: { to: "a" } }, { name: "post_slack_message", args: {} }] }, "Todoist is not connected."]);
+  });
+  await mockModel([[functionCall("tell_user_left_out", { message: "Slack is not connected." })]], async () => {
+    const result = await runAgentTurn(combined);
+    assert.deepEqual([result.kind, result.text], ["text", "Slack is not connected."]);
+  });
+});
+
+test("a correction reaches the right action and nothing is offered until all are valid", async () => {
+  await mockModel([[functionCall("send_gmail", { to: "Ana" }), functionCall("post_slack_message")], [functionCall("send_gmail", { to: "a@b.co" }), functionCall("post_slack_message")]], async requests => {
+    const result = await runAgentTurn({ ...combined, validateAction: async (name, args) => (name === "send_gmail" && args.to === "Ana" ? "Not an address." : null) });
+    const [mail, slack] = requests[1].contents.at(-1).parts.map((part: any) => part.functionResponse.response.error);
+    assert.equal(mail, "Not an address.");
+    assert.match(slack, /None of the actions ran/);
+    assert.equal(result.kind === "action" && result.name, "run_steps");
+  });
+});
+
+test("a lookup that already answers is shown as it is, without a second model call", async () => {
+  await mockModel([[functionCall("search_web")]], async requests => {
+    const result = await runAgentTurn(combined);
+    assert.deepEqual([result.kind, result.text, requests.length], ["text", "**64 kWh** [1](https://ev.example)", 1]);
   });
 });
