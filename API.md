@@ -39,7 +39,7 @@ the only non-JWT routes — they authenticate via Google channel headers and the
 ## Endpoint map (PARTIAL — from `src/app.ts` + route files)
 
 > ⚠️ This map documents roughly a third of the mounted route groups. `src/app.ts` mounts ~28
-> (including `/settings`, `/tasks`, `/weather`, `/fitness`, `/notion`, `/todoist`, `/microsoft`,
+> (including `/settings`, `/tasks`, `/weather`, `/fitness`, `/notion`, `/todoist`,
 > `/slack`, `/jira`, `/hr`, `/sales`, `/personal-assistant`, `/preferences`, `/push-tokens`).
 > **Absence from this file does not mean an endpoint doesn't exist** — check `src/app.ts` and the
 > matching `*.routes.ts`.
@@ -146,7 +146,7 @@ the only non-JWT routes — they authenticate via Google channel headers and the
 | POST | `/scan` | Mark overdue (open→overdue past due) + push-notify; weekly via QStash Schedule in prod |
 | POST | `/seed-demo` | Seed demo invoices (+ paid history) **and expenses with anomalies** for the user |
 
-All AI uses the **Professional-Mode provider (Gemini, `gemini-2.5-flash`)**; set
+All AI uses the **Professional-Mode provider (Gemini, models in `src/services/ai/models.ts`)**; set
 `PROFESSIONAL_AI_PROVIDER=demo` to run offline (deterministic fallbacks). Every generator is
 JSON-only, Zod-validated, and cached in `ai_outputs`. **Dunning send** mirrors
 `events/:id/send-decline-email` (synchronous, returns the sent email). Reminders address
@@ -560,3 +560,18 @@ Every change sends the `revision` last read; a mismatch returns 409 and changes 
 
 `POST /api/v1/accountant/advisor/clients/:id/communication/preview` prepares a client email. Sending with
 `POST .../communication` now requires the reviewed `toEmail`, `subject` and `body`; `{ topic }` alone returns 400.
+
+### `/api/v1/personal-assistant` (Autolink)
+
+| Method | Path | Purpose |
+|--------|------|---------|
+| POST | `/command` | `{ message, conversationId?, fileBase64?, fileMimeType?, fileName?, heldFileName?, lat?, lon?, clientNow?, tz? }`. Returns `{ answer, action, cards?, links?, conversationId, isLive }`. Can take up to 80 seconds when it searches the web. |
+| POST | `/execute` | `{ name, args, conversationId?, tz?, lat?, lon?, fileBase64?, fileMimeType?, fileName? }` runs a confirmed action. Send the file when `args.attachmentName` is set, also inside `args.steps`. |
+
+`action` is `{ id, name, args, summary }`. A warning the user must see comes at the end of `summary`
+after `Caution:`. `answer` next to an action says which part of the request was left out. Several actions arrive as
+`name: "run_steps"` with `args.steps: [{ name, args, summary }]` (at most 10), confirmed once.
+
+`cards` are built from tool data, never from model text: `image`, `places` (address, phone, website,
+directions, rating), `facts`, `found` (the user's own mail and files) and `sources` with
+`suggestionsHtml`, which Google requires to be shown.

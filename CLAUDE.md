@@ -278,16 +278,22 @@ see `src/services/email/templates.service.ts`.
 1. **`geminiClient.ts` — the agent brain, used by BOTH modes.** Gemini REST (no SDK) with
    multimodal `inline_data` + `functionDeclarations`. Everything agentic imports it directly and
    gates on `isGeminiLive()`: `personal-assistant.service.ts`, every professional vertical,
-   `agentLoop.ts`, `attachment.service.ts`, `composio.service.ts`. Env: `GEMINI_API_KEY` /
-   `GEMINI_MODEL` (default `gemini-2.5-flash`).
+   `agentLoop.ts`, `attachment.service.ts`, `composio.service.ts`. Env: `GEMINI_API_KEY`, and
+   optionally one model per tier (`models.ts`): `GEMINI_AGENT_MODEL` for Autolink and web research,
+   `GEMINI_REASONING_MODEL`, and `GEMINI_MODEL` for short, frequent jobs. Google answers retired
+   names with a smaller model instead of an error, so an old name shows up as weaker answers.
 
    **Every Gemini call goes through `geminiRequest.ts`; never `fetch` the API directly.** Autolink
    sends all tools with every question, so one bad declaration breaks every question (Zoom's blank
    enum values did this on 2026-12-28). `requestGemini` drops tools Gemini rejects, then the thinking
-   budget and connected-app tools, and moves to `GEMINI_FALLBACK_MODEL` (default
-   `gemini-flash-latest`) when a model is retired, limited or down. Each recovery is logged as an
+   budget and connected-app tools, and moves to a rolling model of the other size (or
+   `GEMINI_FALLBACK_MODEL`) when a model is retired, limited or down. A spent account raises
+   `AiCreditError`, which tells the user plainly and logs `ACTION NEEDED`. Each recovery is logged as an
    error starting with `[gemini]`: treat it as a bug to fix, not as normal. After changing tools,
-   models or the app catalog, run `npm run ai:check`, which asks the live API to accept every tool.
+   models or the app catalog, run `npm run ai:check`. It asks the live API to accept every tool,
+   checks that every action named in `TOOLKIT_PRIORITY_TOOLS` still exists, and sends everyday requests
+   ("Start a zoom meeting") to confirm that each picks the right tool. Add a request there for every
+   reported "it used the wrong app" bug.
 2. **`provider.ts` (`getProvider({ mode })`) — the older JSON-text abstraction**, used at only
    three call sites in `ai.service.ts`. Professional mode → Gemini. Personal mode →
    `AI_PROVIDER ?? "openai"`, so **the no-arg `getProvider()` resolves to OpenAI unless
@@ -305,6 +311,29 @@ workflows do **not** trust the model to select addresses: the model describes th
 `professional/spreadsheet.service.ts` reapplies date/row filters deterministically and rebuilds the
 recipient list exclusively from parsed rows before returning the confirmation action. Ambiguous dates,
 invalid date cells, truncated sheets, and sends above the 100-recipient safety cap block before send.
+
+### Autolink: lookups, several actions, and what protects them
+- **Lookups** (`personal-assistant/knowledge-tools.ts`): `search_web`, `find_places`,
+  `look_up_vehicle`, `search_my_accounts`, `read_email`, `read_drive_file`, `remember_fact`,
+  `forget_fact`. When one lookup answers the question (`completeAnswer`), its text is the reply, with
+  no second model call. Tool results have `data` (the model reads it) and `display` (only the app
+  does); `answer-cards.ts` turns `display` into cards.
+- **Several actions, one confirmation** (`ai/action-steps.ts`): with `combineWrites`, actions the
+  model proposes together become one `run_steps` action. Independent steps run in parallel. Steps on
+  the same app, steps using `{{1.link}}`, and deletions wait. Work mode keeps its saved tasks instead.
+- **Files**: `send_gmail` with `attachFile` sends the attached file itself; nothing goes to Drive.
+  The guard copies the file name into `attachmentName`, which is what makes the app send the bytes.
+- **Untrusted text.** Mail, files and web pages can contain instructions. The protection is in code,
+  because no prompt is reliable against it. Keep all of these when changing the loop:
+  1. The web researcher is a separate request that sees only the question and has no tools.
+     `withoutPrivateDetails` strips addresses, numbers, keys and unknown URLs from that question.
+  2. Every write still needs the user's confirmation, and `unfamiliarRecipients` warns about an
+     address the user never typed and that is not in their contacts.
+  3. `withTrustedLinks` removes links that no tool returned, and all images.
+  4. Facts are only remembered if the user said them, and only forgotten if the user asked.
+  5. `driveHint` replaces loose file names with the exact names found, before confirmation.
+- Google requires its search suggestions to be shown with a searched answer, and "Google Maps" next
+  to places. Citation links are not stored in chat history (`withoutCitations`).
 
 ### Notification Hub (`/api/v1/notifications`)
 One cross-app queue of things **waiting on the user** — the bell, the "Waiting on you" widget,
@@ -409,10 +438,18 @@ Zoom, Calendly, Dropbox, Airtable, Telegram, Discord, Canvas — Composio owns t
 for most, so **we register no OAuth app and store no tokens** (`composio_connections`, migration
 `060`, holds only a pointer). Setup + costs: [doc/composio-setup.md](doc/composio-setup.md).
 
-**Bring-your-own-credentials.** A toolkit can authenticate against *our own* registered app rather
-than a Composio-managed one — **Canvas** (`CANVAS_CLIENT_ID/SECRET`). `getOrCreateAuthConfig()`
-creates a custom-auth config from those env vars (`BYOC_CREDENTIALS` map); unset → the toolkit
-degrades to a "not supported yet" notice.
+**How the exceptions connect.** Most toolkits use a Composio-managed sign-in. `getOrCreateAuthConfig()`
+handles the rest:
+- `USER_KEY_TOOLKITS` (**Canvas**, **Telegram**): the user pastes a token on Composio's hosted page, so
+  the secret never passes through this server. `connectHint` in the catalog tells them what to bring.
+- `BYOC_CREDENTIALS`: our own OAuth app, when its env vars are set (`CANVAS_*` for one school,
+  `DISCORD_*` for private messages).
+
+**Discord is the `discordbot` toolkit.** The `discord` toolkit is only a sign-in and cannot post, so
+`REPLACED_TOOLKITS` shows old connections as "Reconnection required". Composio's managed bot is shared
+by all of its customers: never offer raw `DISCORDBOT_*` actions to the assistant. Everything goes
+through [discord.service.ts](src/services/discord/discord.service.ts), which is pinned to the server
+the user chose.
 
 **Music = YouTube Music, not Spotify.** Spotify was removed entirely (it needed the user's Spotify
 Premium + Extended Quota Mode, so it never worked in the demo). Music now runs on the native
@@ -421,13 +458,25 @@ which rides the shared Google OAuth `youtube` scope — search + playlists work;
 `music.youtube.com` link to play (the YouTube API has no server-side playback control).
 
 **Otherwise strictly additive.** The remaining native integrations (Google, Slack, Notion, Jira,
-GitHub, Trello, Todoist, Microsoft) are untouched: they are deeper than a generic connector and cost
+GitHub, Trello, Todoist) are untouched: they are deeper than a generic connector and cost
 zero metered Composio calls. Composio is a second tool source on the same agent loop.
 
-Four things worth knowing before touching it:
+### GitHub — everything a user would do on github.com
+[github-tools.ts](src/services/github/github-tools.ts) declares and runs the actions for both
+assistants; [github-workspace.service.ts](src/services/github/github-workspace.service.ts) does the
+work through the Git data API (one commit for any number of files, never a force-push);
+[project-files.ts](src/services/github/project-files.ts) unpacks an attached zip and leaves out
+secrets, `node_modules` and `.git`. An action that needs the attached file carries `attachmentName`;
+`needsAttachedFile()` is the rule the app and the work-mode digest check follow. Deleting a repository
+and changing workflows need the `delete_repo` and `workflow` scopes, so accounts connected before
+those were added must reconnect. "Run it" uses GitHub Pages, StackBlitz or Codespaces: user code never
+runs on our server.
+
+Four things worth knowing before touching Composio:
 - **Tool budget.** Gemini function-calling degrades past a few dozen declarations. Tools are loaded
   only for the toolkits a user actually connected, capped (40 total / 12 per toolkit) and cached
-  5 min. Never load the whole catalog.
+  5 min. Never load the whole catalog. `shareToolBudget` keeps apps the user named whole and lets the
+  rest take turns; `TOOLKIT_PRIORITY_TOOLS` decides which actions of an app come first.
 - **Schema sanitizer.** `toGeminiSchema()` is load-bearing: Composio emits full JSON Schema and
   Gemini accepts only an OpenAPI-3.0 subset, so one unsanitized connector schema HTTP-400s the
   entire turn — including every native tool in the same request.
@@ -540,3 +589,4 @@ stages, `workflow.model.ts` the pure rules, `effects.ts` the record changes and 
 - Stage emails record the attempt before sending. An unconfirmed send needs `again: true` to repeat.
 - Demo loaders delete only `source = 'demo'` rows. Do not widen that.
 - Migration 099 must be applied before this code is deployed.
+- Migration 100 (`assistant_facts`) can be applied at any time: without it Autolink remembers nothing.
