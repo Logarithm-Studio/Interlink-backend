@@ -1074,13 +1074,16 @@ export async function getConversationMessages(
   }
 }
 
+/** Saved so the user sees it, but never fed back: the model would repeat it as its own answer. */
+const AI_UNAVAILABLE_ANSWER = "I ran into a problem reaching the AI service. Please try again in a moment.";
+
 async function getConversationTurns(userId: string, conversationId: string, limit = 8): Promise<PersonalChatTurn[]> {
   try {
     const res = await query<{ role: "user" | "assistant"; content: string }>(
       `SELECT role, content FROM personal_chat_messages
-        WHERE user_id = $1 AND conversation_id = $2
+        WHERE user_id = $1 AND conversation_id = $2 AND content <> $4
         ORDER BY created_at DESC LIMIT $3`,
-      [userId, conversationId, limit],
+      [userId, conversationId, limit, AI_UNAVAILABLE_ANSWER],
     );
     return res.rows.reverse().map((r) => ({ role: r.role, content: r.content }));
   } catch {
@@ -2410,7 +2413,7 @@ export async function command(
     };
   } catch (err) {
     logger.error("[personal-assistant] command failed", { err: String(err) });
-    const answer = "I ran into a problem reaching the AI service. Please try again in a moment.";
+    const answer = AI_UNAVAILABLE_ANSWER;
     await persistMessage(userId, "assistant", answer, convId);
     return { answer, action: null, isLive: false, conversationId: convId };
   }
@@ -2455,7 +2458,7 @@ export async function chat(
     return { answer, isFallback: false };
   } catch (err) {
     logger.error("[personal-assistant] chat failed", { err: String(err) });
-    const answer = "I ran into a problem reaching the AI service. Please try again in a moment.";
+    const answer = AI_UNAVAILABLE_ANSWER;
     await persistMessage(userId, "assistant", answer);
     return { answer, isFallback: true };
   }

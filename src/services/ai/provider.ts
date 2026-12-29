@@ -28,6 +28,7 @@
  */
 
 import OpenAI from "openai";
+import { requestGemini } from "./geminiRequest";
 
 export type AIMode = "personal" | "professional";
 
@@ -161,20 +162,19 @@ class GeminiProvider implements AIProvider {
   ): Promise<AIGenerationResult> {
     const start = Date.now();
 
-    const url =
-      `https://generativelanguage.googleapis.com/v1beta/models/` +
-      `${encodeURIComponent(this.model)}:generateContent?key=${this.apiKey}`;
-
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 30_000);
 
-    let response: Response;
+    let data: {
+      candidates?: { content?: { parts?: { text?: string }[] } }[];
+      modelVersion?: string;
+    };
     try {
-      response = await fetch(url, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
+      const response = await requestGemini({
+        apiKey: this.apiKey,
+        model: this.model,
         signal: controller.signal,
-        body: JSON.stringify({
+        body: {
           system_instruction: { parts: [{ text: systemPrompt }] },
           contents: [{ role: "user", parts: [{ text: userPrompt }] }],
           generationConfig: {
@@ -185,23 +185,12 @@ class GeminiProvider implements AIProvider {
               ? { responseSchema: opts.responseSchema }
               : {}),
           },
-        }),
+        },
       });
+      data = (await response.json()) as typeof data;
     } finally {
       clearTimeout(timeout);
     }
-
-    if (!response.ok) {
-      const errText = await response.text().catch(() => "");
-      throw new Error(
-        `Gemini API error ${response.status}: ${errText.slice(0, 300)}`,
-      );
-    }
-
-    const data = (await response.json()) as {
-      candidates?: { content?: { parts?: { text?: string }[] } }[];
-      modelVersion?: string;
-    };
 
     const raw =
       data.candidates?.[0]?.content?.parts
@@ -232,7 +221,7 @@ function resolveProvider(mode: AIMode): AIProvider {
 
     if (providerName === "gemini") {
       const apiKey = process.env.GEMINI_API_KEY;
-      const model = process.env.GEMINI_MODEL ?? "gemini-2.5-flash";
+      const model = process.env.GEMINI_MODEL?.trim() || "gemini-2.5-flash";
       if (!apiKey) {
         throw new Error(
           "GEMINI_API_KEY environment variable is required for Professional Mode " +
@@ -269,7 +258,7 @@ function resolveProvider(mode: AIMode): AIProvider {
   // Set AI_PROVIDER=gemini in .env to enable; GEMINI_API_KEY must be set.
   if (providerName === "gemini") {
     const apiKey = process.env.GEMINI_API_KEY;
-    const model = process.env.GEMINI_MODEL ?? "gemini-2.5-flash";
+    const model = process.env.GEMINI_MODEL?.trim() || "gemini-2.5-flash";
     if (!apiKey) {
       throw new Error(
         "GEMINI_API_KEY environment variable is required when AI_PROVIDER=gemini. " +

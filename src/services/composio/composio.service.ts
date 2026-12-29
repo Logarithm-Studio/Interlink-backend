@@ -764,7 +764,7 @@ export async function getComposioToolsForUser(userId: string, persona = "finance
         const label = toolkitName(slug);
         const description = `[${label}] ${tool.description ?? tool.name ?? tool.slug}`.slice(0, 1000);
 
-        tools.push({ name: tool.slug, description, parameters });
+        tools.push({ name: tool.slug, description, parameters, optional: true });
         perToolkit += 1;
       }
     }

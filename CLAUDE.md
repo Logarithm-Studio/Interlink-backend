@@ -280,6 +280,14 @@ see `src/services/email/templates.service.ts`.
    gates on `isGeminiLive()`: `personal-assistant.service.ts`, every professional vertical,
    `agentLoop.ts`, `attachment.service.ts`, `composio.service.ts`. Env: `GEMINI_API_KEY` /
    `GEMINI_MODEL` (default `gemini-2.5-flash`).
+
+   **Every Gemini call goes through `geminiRequest.ts`; never `fetch` the API directly.** Autolink
+   sends all tools with every question, so one bad declaration breaks every question (Zoom's blank
+   enum values did this on 2026-12-28). `requestGemini` drops tools Gemini rejects, then the thinking
+   budget and connected-app tools, and moves to `GEMINI_FALLBACK_MODEL` (default
+   `gemini-flash-latest`) when a model is retired, limited or down. Each recovery is logged as an
+   error starting with `[gemini]`: treat it as a bug to fix, not as normal. After changing tools,
+   models or the app catalog, run `npm run ai:check`, which asks the live API to accept every tool.
 2. **`provider.ts` (`getProvider({ mode })`) — the older JSON-text abstraction**, used at only
    three call sites in `ai.service.ts`. Professional mode → Gemini. Personal mode →
    `AI_PROVIDER ?? "openai"`, so **the no-arg `getProvider()` resolves to OpenAI unless
