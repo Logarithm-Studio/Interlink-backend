@@ -8,5 +8,11 @@ export function looksLikeAgentActionRequest(message: string): boolean {
 export function requestsAttachmentAnalysisOnly(message: string): boolean {
   const affirmative = message.replace(/\b(?:do not|don't|never|without)\b[^.!?;\n]*/gi, " ");
   return /^\s*(?:please\s+)?(?:summari[sz]e|analy[sz]e|explain|review|compare)\b/i.test(message)
-    && !/\b(?:save|export|send|email|publish|post|create|add|update|delete|assign|schedule|import|sync|route|set|mark|log|upload|share|book|cancel|remove|move)\b/i.test(affirmative);
+    && !/\b(?:save|export|send|email|publish|post|create|add|update|delete|assign|schedule|import|sync|route|set|mark|log|upload|share|book|cancel|remove|move|commit|push|merge)\b/i.test(affirmative);
+}
+
+/** The user wants the attached file put somewhere, so its content does not have to be readable. */
+export function requestsFileStorage(message: string): boolean {
+  const affirmative = message.replace(/\b(?:do not|don't|never|without)\b[^.!?;\n]*/gi, " ");
+  return /\b(?:upload|save|store|share|send|e-?mail|mail|forward|commit|push|add|put|publish)\b/i.test(affirmative);
 }

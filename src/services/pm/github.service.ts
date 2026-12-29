@@ -54,7 +54,8 @@ export function buildAuthUrl(state: string): string {
   const params = new URLSearchParams({
     client_id: clientId(),
     redirect_uri: redirectUri(),
-    scope: "repo read:user",
+    // delete_repo and workflow cover deleting repositories and changing GitHub Actions files.
+    scope: "repo delete_repo workflow read:user",
     state,
   });
   return `${GITHUB_OAUTH}/login/oauth/authorize?${params}`;

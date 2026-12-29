@@ -1,5 +1,8 @@
 import { unzipSync } from "fflate";
+import { requestsFileStorage } from "./agent-intent";
 import type { GeminiPart } from "./geminiClient";
+import { isZip, projectFilesFrom, textOf, type ProjectFile } from "../github/project-files";
+import { AppError } from "../../utils/errors";
 import {
   spreadsheetContextText,
   tryParseSpreadsheetAttachment,
@@ -16,7 +19,8 @@ export interface PreparedAssistantAttachment {
   parts: GeminiPart[];
   spreadsheet?: ParsedSpreadsheet;
   effectiveMimeType: string;
-  kind: "spreadsheet" | "text" | "document" | "media";
+  /** "stored" is a file whose content the model cannot see: it can only be uploaded somewhere. */
+  kind: "spreadsheet" | "text" | "document" | "media" | "archive" | "stored";
 }
 
 export type PrepareAssistantAttachmentResult =
@@ -167,7 +171,8 @@ function isTextAttachment(mimeType: string, extension: string): boolean {
     [
       "txt", "md", "markdown", "csv", "tsv", "json", "jsonl", "xml", "html", "htm", "yaml", "yml", "rtf",
       "js", "jsx", "ts", "tsx", "css", "scss", "sql", "py", "java", "kt", "swift", "go", "rs", "c", "h",
-      "cpp", "hpp", "sh", "ps1", "env", "log",
+      "cpp", "hpp", "sh", "ps1", "env", "log", "svg", "toml", "ini", "conf", "properties", "gradle", "php", "rb",
+      "dart", "vue", "svelte", "astro", "cs", "lua", "r", "ipynb", "bat", "gitignore", "dockerfile", "mjs", "cjs",
     ].includes(extension)
   );
 }
@@ -195,13 +200,37 @@ function boundedTextContext(name: string, text: string): string {
     .join("\n");
 }
 
+/** Files that explain a project come first, then source files by path. */
+function projectFileRank(path: string): number {
+  if (/^readme[^/]*$/i.test(path)) return 0;
+  if (/^(package\.json|pyproject\.toml|requirements\.txt|pom\.xml|build\.gradle|go\.mod|cargo\.toml|composer\.json|index\.html)$/i.test(path)) return 1;
+  return /(^|\/)[^/]*(\.lock|-lock\.(json|yaml)|\.min\.(js|css)|\.map)$/i.test(path) ? 3 : 2;
+}
+
+function archiveContext(name: string, files: ProjectFile[], leftOut: string[]): string {
+  const paths = files.map((file) => file.path);
+  let context = `ZIP FILE "${name}" with ${files.length} files:\n${paths.slice(0, 200).join("\n")}${paths.length > 200 ? "\n(more files not listed)" : ""}`;
+  if (leftOut.length) context += `\nNot shown and never committed, because they may hold passwords or keys: ${leftOut.slice(0, 20).join(", ")}`;
+  context += "\nTo put these files in a GitHub repository, pass this file name as attachmentName.";
+  const ordered = [...files].sort((a, b) => projectFileRank(a.path) - projectFileRank(b.path) || naturalEntryOrder(a.path, b.path));
+  for (const file of ordered) {
+    const content = textOf(file.content);
+    if (content === null || projectFileRank(file.path) === 3) continue;
+    if (context.length + content.length > MAX_EXTRACTED_TEXT_CHARS) continue;
+    context += `\n\n--- ${file.path} ---\n${content}`;
+  }
+  return context;
+}
+
 /**
  * Prepare one attachment consistently for both Personal and Professional assistants.
  * Spreadsheet/office/text formats are parsed locally; Gemini-supported media and PDFs
- * are sent inline. Unknown binary files fail closed so the model cannot invent content.
+ * are sent inline. Unknown binary files fail closed so the model cannot invent content, unless
+ * the request is to put the file somewhere: then only its name and size are given.
  */
 export function prepareAssistantAttachment(
   attachment: AssistantAttachment,
+  request = "",
 ): PrepareAssistantAttachmentResult {
   let buffer: Buffer;
   try {
@@ -220,6 +249,30 @@ export function prepareAssistantAttachment(
   }
 
   const mimeType = effectiveMimeType(attachment.mimeType, attachment.name);
+  const stored: PrepareAssistantAttachmentResult | null = requestsFileStorage(request)
+    ? {
+        ok: true,
+        value: {
+          kind: "stored",
+          effectiveMimeType: mimeType,
+          parts: [{ text: `ATTACHED FILE "${name}" (${mimeType}, ${Math.ceil(buffer.length / 1024)} KB). Its content cannot be read here, so never describe it. It can be uploaded with upload_to_drive or committed to GitHub with attachmentName.` }],
+        },
+      }
+    : null;
+
+  if (isZip(name, buffer)) {
+    try {
+      const { files, skipped } = projectFilesFrom(name, buffer);
+      return {
+        ok: true,
+        value: { kind: "archive", effectiveMimeType: mimeType, parts: [{ text: boundedTextContext(name, archiveContext(name, files, skipped.map((file) => file.path))) }] },
+      };
+    } catch (error) {
+      if (error instanceof AppError) return { ok: false, message: error.message };
+      throw error;
+    }
+  }
+
   const spreadsheet = tryParseSpreadsheetAttachment(attachment.data, mimeType, attachment.name);
   if (spreadsheet) {
     return {
@@ -255,7 +308,7 @@ export function prepareAssistantAttachment(
   if (isTextAttachment(mimeType, extension)) {
     const text = readableUtf8(buffer);
     if (text == null) {
-      return {
+      return stored ?? {
         ok: false,
         message: `I couldn't decode "${name}" as text. Save it as UTF-8 or PDF and attach it again.`,
       };
@@ -289,10 +342,10 @@ export function prepareAssistantAttachment(
     };
   }
 
-  return {
+  return stored ?? {
     ok: false,
     message:
       `I can't safely read "${name}" (${mimeType}) yet. ` +
-      "Use PDF, DOCX, PPTX, XLSX/XLS/CSV, ODT/ODS/ODP, EPUB, an image, audio/video, or a UTF-8 text/code file.",
+      "Use PDF, DOCX, PPTX, XLSX/XLS/CSV, ODT/ODS/ODP, EPUB, ZIP, an image, audio/video, or a UTF-8 text/code file.",
   };
 }
