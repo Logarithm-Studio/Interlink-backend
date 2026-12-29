@@ -524,7 +524,7 @@ export async function disconnectToolkit(userId: string, toolkitSlug: string): Pr
  * in the same request. This sanitizer is load-bearing, not defensive polish.
  *
  * Dropped: $schema/$ref/$defs/definitions, additionalProperties, oneOf/allOf/not,
- * examples, and unsupported `format` values. `anyOf` is dropped rather than translated
+ * examples, blank enum values, and unsupported `format` values. `anyOf` is dropped rather than translated
  * because Gemini's support for it is inconsistent across model versions.
  */
 const GEMINI_ALLOWED_FORMATS = new Set(["enum", "date-time"]);
@@ -556,8 +556,22 @@ export function toGeminiSchema(node: unknown, depth = 0): Record<string, unknown
   if (typeof src.description === "string" && src.description.trim()) {
     out.description = src.description.slice(0, 500);
   }
-  if (Array.isArray(src.enum) && src.enum.length > 0) out.enum = src.enum.map(String);
-  if (typeof src.format === "string" && GEMINI_ALLOWED_FORMATS.has(src.format)) {
+  if (Array.isArray(src.enum)) {
+    // Gemini rejects the entire request when any enum value is blank. Connectors such as
+    // Zoom use "" for "not set", which the model can express by omitting the field.
+    const values = [...new Set(src.enum.filter((v) => v !== null && v !== undefined).map(String))]
+      .filter((v) => v.trim() !== "");
+    if (values.length > 0) {
+      if (out.type === "string") {
+        out.enum = values;
+      } else {
+        // Gemini enums are strings, which would never match a numeric or boolean argument.
+        const allowed = `Allowed values: ${values.slice(0, 50).join(", ")}.`;
+        out.description = out.description ? `${out.description} ${allowed}` : allowed;
+      }
+    }
+  }
+  if (typeof src.format === "string" && GEMINI_ALLOWED_FORMATS.has(src.format) && (src.format !== "enum" || out.enum)) {
     out.format = src.format;
   }
 

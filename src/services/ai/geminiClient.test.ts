@@ -87,3 +87,52 @@ test("Google Search grounding leaves source collections empty when metadata is a
     if (originalProvider === undefined) delete process.env.PROFESSIONAL_AI_PROVIDER; else process.env.PROFESSIONAL_AI_PROVIDER = originalProvider;
   }
 });
+
+async function withFakeGemini(respond: (toolNames: string[]) => Response, run: (calls: string[][]) => Promise<void>) {
+  const originalFetch = globalThis.fetch;
+  const originalKey = process.env.GEMINI_API_KEY;
+  const originalProvider = process.env.PROFESSIONAL_AI_PROVIDER;
+  process.env.GEMINI_API_KEY = "test-key";
+  process.env.PROFESSIONAL_AI_PROVIDER = "gemini";
+  const calls: string[][] = [];
+  globalThis.fetch = (async (_url, init) => {
+    const names = JSON.parse(String(init?.body)).tools[0].function_declarations.map((tool: { name: string }) => tool.name);
+    calls.push(names);
+    return respond(names);
+  }) as typeof fetch;
+  try {
+    await run(calls);
+  } finally {
+    globalThis.fetch = originalFetch;
+    if (originalKey === undefined) delete process.env.GEMINI_API_KEY; else process.env.GEMINI_API_KEY = originalKey;
+    if (originalProvider === undefined) delete process.env.PROFESSIONAL_AI_PROVIDER; else process.env.PROFESSIONAL_AI_PROVIDER = originalProvider;
+  }
+}
+
+const tool = (name: string) => ({ name, description: name, parameters: { type: "object", properties: {} } });
+const rejection = (...indexes: number[]) => new Response(JSON.stringify({ error: { code: 400, message: indexes.map(i => `* GenerateContentRequest.tools[0].function_declarations[${i}].parameters.properties[role].enum[0]: cannot be empty`).join("\n") } }), { status: 400 });
+const answer = () => new Response(JSON.stringify({ candidates: [{ content: { parts: [{ text: "Hello" }] } }] }), { status: 200 });
+
+test("one invalid connector tool is dropped instead of failing the whole request", async () => {
+  await withFakeGemini(names => names.includes("BAD_ONE") ? rejection(names.indexOf("BAD_ONE"), names.indexOf("BAD_TWO")) : answer(), async calls => {
+    const result = await geminiGenerateContent({ system: "s", parts: [{ text: "Hello" }], json: false, tools: ["read_mail", "BAD_ONE", "list_events", "BAD_TWO"].map(tool) });
+    assert.equal(result.raw, "Hello");
+    assert.deepEqual(calls, [["read_mail", "BAD_ONE", "list_events", "BAD_TWO"], ["read_mail", "list_events"]]);
+  });
+});
+
+test("other provider errors are not retried, and retries stay bounded", async () => {
+  const send = (names: string[]) => geminiGenerateContent({ system: "s", parts: [{ text: "Hello" }], json: false, tools: names.map(tool) });
+  await withFakeGemini(() => new Response("{}", { status: 429 }), async calls => {
+    await assert.rejects(send(["a", "b"]), /\(429\)/);
+    assert.equal(calls.length, 1);
+  });
+  await withFakeGemini(() => rejection(0), async calls => {
+    await assert.rejects(send(["a"]), /\(400\)/);
+    assert.equal(calls.length, 1);
+  });
+  await withFakeGemini(() => rejection(0), async calls => {
+    await assert.rejects(send(["a", "b", "c", "d", "e", "f"]), /\(400\)/);
+    assert.equal(calls.length, 4);
+  });
+});

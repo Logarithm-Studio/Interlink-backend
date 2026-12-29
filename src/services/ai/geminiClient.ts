@@ -10,6 +10,8 @@
  * offline/demo case (no live key) — same philosophy as the JSON generators.
  */
 
+import { logger } from "../../observability/logger";
+
 // ─── Types ────────────────────────────────────────────────────────────────────
 
 export type GeminiPart =
@@ -80,6 +82,18 @@ function toApiPart(p: GeminiPart): Record<string, unknown> {
   if ("functionCall" in p) return { functionCall: p.functionCall, ...(p.thoughtSignature ? { thoughtSignature: p.thoughtSignature } : {}) };
   return { functionResponse: { name: p.functionResponse.name, response: p.functionResponse.response } };
 }
+
+/**
+ * Gemini rejects a whole request when one tool declaration is invalid, and names the
+ * offending declarations by index. Returns those indexes, or [] for any other error.
+ */
+export function rejectedToolIndexes(errorBody: string, toolCount: number): number[] {
+  const indexes = [...errorBody.matchAll(/function_declarations\[(\d+)\]/g)].map((match) => Number(match[1]));
+  return [...new Set(indexes)].filter((index) => index < toolCount);
+}
+
+/** Enough for errors that only surface once an earlier rejected tool is gone. */
+const MAX_TOOL_REJECTION_RETRIES = 3;
 
 export async function geminiGenerateContent(args: {
   system: string;
@@ -159,16 +173,18 @@ export async function geminiGenerateContent(args: {
     contents,
     generationConfig,
   };
-  if (args.tools && args.tools.length > 0) {
-    body.tools = [
-      {
-        function_declarations: args.tools.map((t) => ({
-          name: t.name,
-          description: t.description,
-          parameters: t.parameters,
-        })),
-      },
-    ];
+  let tools = args.tools ?? [];
+  const declareTools = () => [
+    {
+      function_declarations: tools.map((t) => ({
+        name: t.name,
+        description: t.description,
+        parameters: t.parameters,
+      })),
+    },
+  ];
+  if (tools.length > 0) {
+    body.tools = declareTools();
     body.tool_config = {
       function_calling_config: { mode: args.toolMode ?? "AUTO" },
     };
@@ -182,16 +198,26 @@ export async function geminiGenerateContent(args: {
   let response: Response;
   let payload: unknown;
   try {
-    response = await fetch(url, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      signal: controller.signal,
-      body: JSON.stringify(body),
-    });
-    if (!response.ok) {
+    for (let attempt = 0; ; attempt++) {
+      response = await fetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        signal: controller.signal,
+        body: JSON.stringify(body),
+      });
+      if (response.ok) break;
       // Avoid echoing provider response bodies, which may contain private inputs.
-      await response.text();
-      throw new Error(`Gemini request failed (${response.status}). Please try again.`);
+      const errorBody = await response.text();
+      const rejected = response.status === 400 ? rejectedToolIndexes(errorBody, tools.length) : [];
+      if (!rejected.length || rejected.length === tools.length || attempt >= MAX_TOOL_REJECTION_RETRIES) {
+        throw new Error(`Gemini request failed (${response.status}). Please try again.`);
+      }
+      // One malformed connector tool must not take every other tool down with it.
+      logger.error("[gemini] dropped tools with invalid declarations", {
+        tools: rejected.map((index) => tools[index].name).join(","),
+      });
+      tools = tools.filter((_tool, index) => !rejected.includes(index));
+      body.tools = declareTools();
     }
     payload = await response.json();
   } finally {
