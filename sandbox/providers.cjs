@@ -79,13 +79,15 @@ function createProviders(db, identity, base) {
       default: throw Error('Unsupported sandbox provider tool: '+slug);
     }
   }
+  const original = {};
   function patch(composio) {
+    original.listConnections=composio.listConnections;
     composio.isComposioLive=()=>true; composio.listConnections=list; composio.syncConnections=list;
     composio.connectToolkit=async(uid,slug)=>({redirectUrl:await connect(uid,slug)}); composio.disconnectToolkit=async(uid,slug)=>status(uid,slug,'revoked');
     composio.executeComposioTool=execute;
     composio.executeComposioProxy=async()=>{throw Error('Unsupported sandbox provider proxy')};
     composio.getComposioToolsForUser=async()=>[];
   }
-  return {patch,status,list,connect,complete,calls,posts,faults,targets,clear:()=>{connections.clear();consent.clear();posts.clear();calls.length=0;faults.clear()}};
+  return {patch,original,status,list,connect,complete,calls,posts,faults,targets,clear:()=>{connections.clear();consent.clear();posts.clear();calls.length=0;faults.clear()}};
 }
 module.exports={createProviders};
